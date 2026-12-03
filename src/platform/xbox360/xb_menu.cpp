@@ -535,7 +535,7 @@ static void settings_page(UiMenu *m, const Config *c, int page, int perGame, int
     m->sel = sel < m->count ? sel : 0;
 }
 
-enum { C_STICK = PADIN_COUNT, C_STICK_DPAD, C_DEAD, C_RANGE, C_INVERT, C_RUMBLE, C_RESET, C_BACK, C_COUNT };
+enum { C_STICK = PADIN_COUNT, C_STICK_DPAD, C_DEAD, C_RANGE, C_INVERT, C_RUMBLE, C_KBLAYOUT, C_RESET, C_BACK, C_COUNT };
 #define CAPTURE_MS 5000
 #define CTL_X 70.0f
 #define CTL_Y 40.0f
@@ -559,7 +559,7 @@ static ControlsState s_ctl;
 
 static const char *ctl_item_name(int item)
 {
-    static const int labels[] = { T_ANALOG_STICK, T_STICK_DPAD, T_DEAD_ZONE, T_SENSITIVITY, T_INVERT, T_RUMBLE, T_DEFAULT_CONTROLS, T_BACK };
+    static const int labels[] = { T_ANALOG_STICK, T_STICK_DPAD, T_DEAD_ZONE, T_SENSITIVITY, T_INVERT, T_RUMBLE, T_KB_LAYOUT, T_DEFAULT_CONTROLS, T_BACK };
     if (item >= PADIN_UP && item < PADIN_COUNT) return input_name(item);
     if (item < PADIN_COUNT) return Trf(T_DC_BUTTON, input_name(item));
     return Tr(labels[item - C_STICK]);
@@ -567,8 +567,8 @@ static const char *ctl_item_name(int item)
 
 #define CTL_AREA_X (CTL_X + 24 + CTL_LISTW + 40)
 #define CTL_AREA_W (CTL_X + CTL_W - 40 - CTL_AREA_X)
-#define CTL_PAD_S (CTL_AREA_W * 0.40f / 100.0f)
-#define CTL_OPT_ROW 29.0f
+#define CTL_PAD_S (CTL_AREA_W * 0.38f / 100.0f)
+#define CTL_OPT_ROW 27.0f
 #define CTL_OPT_TOP (CTL_Y + CTL_TOP + 78 * CTL_PAD_S + 36)
 
 static void ctl_place(int item, float *x, float *y, float *w)
@@ -829,6 +829,11 @@ static void controls_draw(int sel)
         }
         else if (i == C_RUMBLE)
             draw_value(right, cy, onoff(s_ctl.c->rumble), s);
+        else if (i == C_KBLAYOUT)
+        {
+            int k = s_ctl.c->kbLayout;
+            draw_value(right, cy, k == 1 ? "< QWERTY >" : k == 2 ? "< AZERTY >" : chev(T_ORIENT_AUTO), s);
+        }
         else if (i == C_DEAD || i == C_RANGE)
         {
             char v[32];
@@ -938,6 +943,11 @@ static int controls_page(IDirect3DDevice9 *dev, Config *c, UiBackgroundFn backgr
             else if (sel == C_RUMBLE && (dir || (down & XINPUT_GAMEPAD_A)))
             {
                 c->rumble = !c->rumble;
+                changed = 1;
+            }
+            else if (sel == C_KBLAYOUT && (dir || (down & XINPUT_GAMEPAD_A)))
+            {
+                c->kbLayout = (c->kbLayout + 3 + (dir ? dir : 1)) % 3;
                 changed = 1;
             }
             else if (sel == C_RESET && (down & XINPUT_GAMEPAD_A))

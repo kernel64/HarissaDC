@@ -221,9 +221,12 @@ void sh4_ocram_write(u32 addr, u32 value, int size)
     else buf_w8(s_ocram, off, (u8)value);
 }
 
+void (*g_sq_flush_hook)(u32 addr);
+
 void sh4_sq_flush(u32 addr)
 {
     int q = (addr >> 5) & 1;
+    if (g_sq_flush_hook) g_sq_flush_hook(addr);
     u32 qacr = q ? g_ccn.qacr1 : g_ccn.qacr0;
     if (g_mmu_sq_only)
     {

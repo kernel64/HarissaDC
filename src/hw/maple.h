@@ -35,6 +35,22 @@ void maple_dma_start(void);
 void maple_vblank(void);
 void maple_set_pad(int port, const MaplePad *pad);
 
+void maple_set_keyboard_port(int port);
+int maple_keyboard_port(void);
+int maple_controller1_port(void);
+#define DC_KB_LCTRL  0x01u
+#define DC_KB_LSHIFT 0x02u
+#define DC_KB_LALT   0x04u
+#define DC_KB_LGUI   0x08u
+#define DC_KB_RCTRL  0x10u
+#define DC_KB_RSHIFT 0x20u
+#define DC_KB_RALT   0x40u
+#define DC_KB_RGUI   0x80u
+void maple_set_keyboard_keys(u8 modifiers, const u8 keys[6]);
+#define MAPLE_KB_QWERTY 0
+#define MAPLE_KB_AZERTY 1
+void maple_keyboard_from_layout(int layout, u8 *modifiers, u8 keys[6]);
+
 void maple_set_rumble_pack(int plugged);
 int maple_take_rumble(int port, float *power, u32 *ms);
 

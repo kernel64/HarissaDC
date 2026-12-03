@@ -107,6 +107,12 @@ directions can also be given to any button, and **Stick as D-pad** plays the gam
 the D-pad (Dino Crisis...) with a stick. Vibration
 (the Dreamcast vibration pack) is on by default and can be turned off there too.
 
+**Keyboard**: a USB keyboard or a chatpad on the Xbox works as the Dreamcast keyboard.
+The Typing of the Dead gets it by itself (on port A); for other games, add `keyboard=1`
+(the port, 1 to 4) to `harissadc.ini`. **Settings > Controls > Keyboard layout** (Auto,
+QWERTY or AZERTY; Auto picks AZERTY when the console is in French) makes a French
+keyboard type the letters printed on its keys.
+
 **Light gun**: Ranger Mission, Sports Shooting USA, SEGA Clay Challenge and Extreme
 Hunting 2 get a light gun by themselves: the left stick aims, RT or A fires, B fires off
 the screen (reload), START is the gun's Start. For other shooting games, add

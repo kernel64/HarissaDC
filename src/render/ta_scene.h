@@ -25,7 +25,10 @@ struct TaStrip
     u32 first, count;
     u32 clip;
     u32 pass;
+    u32 uvIn;
 };
+
+#define TA_UV_UNKNOWN 0xFFu
 
 #define TA_CLIP_MODE(c) ((c) >> 24)
 #define TA_CLIP_X0(c) ((c) & 63u)

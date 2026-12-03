@@ -190,9 +190,10 @@ static void ta_keep_list(void)
     s_taData = s_taBuf[s_taCur];
 }
 
-static void ta_list_end(void)
+static void ta_list_end(u32 pcw)
 {
     static const int bits[5] = { HOLLY_OPAQUE_END, HOLLY_OPAQUE_MOD_END, HOLLY_TRANS_END, HOLLY_TRANS_MOD_END, HOLLY_PUNCH_END };
+    if (s_list == LIST_NONE) s_list = PCW_LIST_TYPE(pcw);
     if (s_list < 5) holly_raise(bits[s_list]);
     s_stats.listEnds++;
     s_list = LIST_NONE;
@@ -206,7 +207,7 @@ static u32 ta_param_words(u32 pcw)
     {
         u32 list = s_list != LIST_NONE ? s_list : PCW_LIST_TYPE(pcw);
         if (list == LIST_OPAQUE_MOD || list == LIST_TRANS_MOD) return 8;
-        return (PCW_COL_TYPE(pcw) == 2 && (PCW_OFFSET(pcw) || PCW_VOLUME(pcw))) ? 16 : 8;
+        return (PCW_COL_TYPE(pcw) == 2 && ((PCW_OFFSET(pcw) && PCW_TEXTURE(pcw)) || PCW_VOLUME(pcw))) ? 16 : 8;
     }
     case PARA_VERTEX:
         return s_vertexWords;
@@ -225,30 +226,35 @@ static u32 vertex_words(u32 pcw, int sprite)
     return 8;
 }
 
-static void ta_param(const u32 *p)
+static void ta_param(const u32 *p, u32 nw)
 {
     u32 pcw = p[0], type = PCW_PARA_TYPE(pcw);
-    if (!s_taWords) s_doneValid[s_taCur] = 0;
-    if (s_taWords + s_paramWords <= TA_MAX_WORDS)
+    if (!s_taWords)
+    {
+        s_doneValid[s_taCur] = 0;
+        if (s_doneIsp[0] == s_taIsp) s_doneValid[0] = 0;
+        if (s_doneIsp[1] == s_taIsp) s_doneValid[1] = 0;
+    }
+    if (s_taWords + nw <= TA_MAX_WORDS)
     {
         u32 *d = s_taData + s_taWords, k;
-        for (k = 0; k < s_paramWords; k += 8)
+        for (k = 0; k < nw; k += 8)
             if (!((size_t)(d + k) & 127) && s_taWords + k + 32 <= TA_MAX_WORDS) EMU_ZERO_LINE(d + k);
-        for (k = 0; k + 4 <= s_paramWords; k += 4)
+        for (k = 0; k + 4 <= nw; k += 4)
         {
             d[k] = p[k];
             d[k + 1] = p[k + 1];
             d[k + 2] = p[k + 2];
             d[k + 3] = p[k + 3];
         }
-        for (; k < s_paramWords; k++) d[k] = p[k];
-        s_taWords += s_paramWords;
+        for (; k < nw; k++) d[k] = p[k];
+        s_taWords += nw;
     }
     s_stats.params++;
     switch (type)
     {
     case PARA_END_OF_LIST:
-        ta_list_end();
+        ta_list_end(pcw);
         break;
     case PARA_POLYGON:
     case PARA_SPRITE:
@@ -272,7 +278,7 @@ static void ta_write_word(u32 w)
     if (s_fifoWords == 1) s_paramWords = ta_param_words(w);
     if (s_fifoWords == s_paramWords)
     {
-        ta_param(s_fifo);
+        ta_param(s_fifo, s_paramWords);
         s_fifoWords = 0;
     }
     if (s_fifoWords >= 16) s_fifoWords = 0;
@@ -557,8 +563,6 @@ void pvr_write(u32 addr, u32 value, int size)
         {
             ta_keep_list();
             s_taIsp = REG(TA_ISP_BASE) & 0x7FFFFFu;
-            if (s_doneIsp[0] == s_taIsp) s_doneValid[0] = 0;
-            if (s_doneIsp[1] == s_taIsp) s_doneValid[1] = 0;
             ta_reset();
             REG(TA_ITP_CURRENT) = REG(TA_ISP_BASE);
             REG(TA_NEXT_OPB) = REG(TA_NEXT_OPB_INIT);
@@ -593,6 +597,39 @@ void pvr_write(u32 addr, u32 value, int size)
 int g_pvr_ta_skip;
 static int s_skipHalf;
 
+u32 *pvr_ta_vertex8(u32 pcw)
+{
+    u32 *d;
+    if (g_pvr_ta_skip || s_fifoWords || PCW_PARA_TYPE(pcw) != PARA_VERTEX || s_vertexWords != 8 || !s_taWords ||
+        s_taWords + 8 > TA_MAX_WORDS)
+        return NULL;
+    s_paramWords = 8;
+    d = s_taData + s_taWords;
+    if (!((size_t)d & 127) && s_taWords + 32 <= TA_MAX_WORDS) EMU_ZERO_LINE(d);
+    s_taWords += 8;
+    s_stats.params++;
+    s_stats.vertices++;
+    return d;
+}
+
+u32 *pvr_ta_vertices8(u32 *n)
+{
+    u32 room;
+    if (g_pvr_ta_skip || s_fifoWords || s_vertexWords != 8 || !s_taWords || s_taWords + 8 > TA_MAX_WORDS) return NULL;
+    room = (TA_MAX_WORDS - s_taWords) / 8;
+    if (*n > room) *n = room;
+    return s_taData + s_taWords;
+}
+
+void pvr_ta_vertices8_done(u32 n)
+{
+    if (!n) return;
+    s_paramWords = 8;
+    s_taWords += 8 * n;
+    s_stats.params += n;
+    s_stats.vertices += n;
+}
+
 void pvr_ta_sq(const u32 *words)
 {
     if (!g_pvr_ta_skip && s_fifoWords == 0)
@@ -601,7 +638,7 @@ void pvr_ta_sq(const u32 *words)
         if (n == 8)
         {
             s_paramWords = 8;
-            ta_param(words);
+            ta_param(words, 8);
             return;
         }
     }
@@ -629,7 +666,7 @@ void pvr_ta_fifo(const u32 *words, u32 n)
         s_paramWords = ta_param_words(words[0]);
         if (s_paramWords == 8)
         {
-            ta_param(words);
+            ta_param(words, 8);
             return;
         }
         memcpy(s_fifo, words, 32);
@@ -639,7 +676,7 @@ void pvr_ta_fifo(const u32 *words, u32 n)
     if (n == 8 && s_fifoWords == 8 && s_paramWords == 16)
     {
         memcpy(s_fifo + 8, words, 32);
-        ta_param(s_fifo);
+        ta_param(s_fifo, 16);
         s_fifoWords = 0;
         return;
     }

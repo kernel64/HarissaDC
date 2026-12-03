@@ -247,6 +247,7 @@ INPUT_ADDED = %s: ещё %s
 CLICK = Нажатие
 N_INPUTS = Кнопок: %d
 RUMBLE = Вибрация
+KB_LAYOUT = Раскладка клавиатуры
 DPAD_FIXED = Крестовина геймпада Xbox
 HEAD_MORE = ПАРАМЕТРЫ
 DPAD_UP = Крест. вверх

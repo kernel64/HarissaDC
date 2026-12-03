@@ -19,6 +19,7 @@
 #include "pvr.h"
 #include "../bios/hle_bios.h"
 #include "../core/log.h"
+#include "modem.h"
 #include "../core/prof.h"
 #include "../core/sched.h"
 #include "../core/state.h"
@@ -63,7 +64,7 @@ static u32 area0_read(u32 addr, int size)
     if (a >= 0x005F7000u && a < 0x005F7100u) return gdrom_read(a, size);
     if (a >= 0x005F6800u && a < 0x005F8000u) return holly_read(a, size);
     if (a >= 0x005F8000u && a < 0x005FA000u) return pvr_read(a, size);
-    if (a >= 0x00600000u && a < 0x00700000u) return 0;
+    if (a >= 0x00600000u && a < 0x00700000u) return a < 0x00600800u ? modem_read(a, size) : 0;
     if (a >= 0x00700000u && a < 0x00800000u) return sound_sh4_read(a, size);
     return 0;
 }
@@ -75,6 +76,7 @@ static void area0_write(u32 addr, u32 value, int size)
     if (a >= 0x005F7000u && a < 0x005F7100u) { gdrom_write(a, value, size); return; }
     if (a >= 0x005F6800u && a < 0x005F8000u) { holly_write(a, value, size); return; }
     if (a >= 0x005F8000u && a < 0x005FA000u) { pvr_write(a, value, size); return; }
+    if (a >= 0x00600000u && a < 0x00600800u) { modem_write(a, value, size); return; }
     if (a >= 0x00700000u && a < 0x00800000u) { sound_sh4_write(a, value, size); return; }
 }
 
@@ -240,7 +242,9 @@ void dc_reset(void)
     gdrom_reset();
     cdda_init();
     holly_late_init();
+    modem_init();
     cdda_reset();
+    modem_reset();
     aica_reset();
     flash_reset();
     hle_bios_reset();
@@ -345,6 +349,8 @@ static void machine_state(StateIO *io)
     else sh4_mmu_reset();
     if (!io->loading || io->pos < h.total) cdda_state(io);
     else cdda_reset();
+    if (!io->loading || io->pos < h.total) modem_state(io);
+    else modem_reset();
 }
 
 u32 dc_state_size(void)

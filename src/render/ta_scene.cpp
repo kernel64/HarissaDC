@@ -113,16 +113,17 @@ static u32 argb_from_floats(f32 a, f32 r, f32 g, f32 b)
     return (to_byte(a) << 24) | (to_byte(r) << 16) | (to_byte(g) << 8) | to_byte(b);
 }
 
-static u32 intensity_fix16(u32 bits)
+static EMU_INLINE u32 intensity_fix16(u32 bits)
 {
-    u32 e = bits >> 23, shift;
-    if ((s32)bits <= 0) return 0;
-    if (e >= 127) return 65536;
-    shift = 134 - e;
-    return shift >= 32 ? 0 : ((bits & 0x7FFFFFu) | 0x800000u) >> shift;
+    u32 e = (bits >> 23) & 0xFF, sh = 134u - e;
+    u32 frac = ((bits & 0x7FFFFFu) | 0x800000u) >> (sh & 31);
+    u32 inRange = 0u - (u32)(sh < 32u);
+    u32 notBig = 0u - (u32)(sh - 8u < 127u);
+    u32 pos = ((bits >> 31) | (((bits - 1u) & ~bits) >> 31)) - 1u;
+    return ((frac & inRange & notBig) | (65536u & ~notBig)) & pos;
 }
 
-static u32 scale_color(u32 face, u32 intensityBits)
+static EMU_INLINE u32 scale_color(u32 face, u32 intensityBits)
 {
     u32 k = intensity_fix16(intensityBits);
     u32 r = (((face >> 16) & 255) * k + 32768) >> 16, g = (((face >> 8) & 255) * k + 32768) >> 16,
@@ -253,6 +254,7 @@ static TaStrip *add_strip(TaScene *s)
         s->stripCap = cap;
     }
     s->strips[s->stripCount].clip = 0;
+    s->strips[s->stripCount].uvIn = TA_UV_UNKNOWN;
     return &s->strips[s->stripCount++];
 }
 
@@ -310,7 +312,7 @@ static u32 param_words(u32 pcw, u32 list, u32 vertexWords)
     if (type == PARA_POLYGON)
     {
         if (list == TA_LIST_OPAQUE_MOD || list == TA_LIST_TRANS_MOD) return 8;
-        return (((pcw >> 4) & 3) == 2 && (((pcw >> 2) & 1) || ((pcw >> 6) & 1))) ? 16 : 8;
+        return (((pcw >> 4) & 3) == 2 && ((((pcw >> 2) & (pcw >> 3)) & 1) || ((pcw >> 6) & 1))) ? 16 : 8;
     }
     return 8;
 }
@@ -328,7 +330,15 @@ static void put_bits(f32 *dst, u32 bits)
     memcpy(dst, &bits, 4);
 }
 
-static void decode_vertex(TaVertex *v, const u32 *p, const Header *h)
+#define UV_HI 0x3F8020C5u
+#define UV_LO 0xBA83126Fu
+static EMU_INLINE u32 uv_in_range(u32 u, u32 w)
+{
+    return (u32)(u <= UV_HI || (u >= 0x80000000u && u <= UV_LO) || (u & 0x7FFFFFFFu) > 0x7F800000u) |
+           ((u32)(w <= UV_HI || (w >= 0x80000000u && w <= UV_LO) || (w & 0x7FFFFFFFu) > 0x7F800000u) << 1);
+}
+
+static u32 decode_vertex(TaVertex *v, const u32 *p, const Header *h)
 {
     u32 pcw = h->pcw, tex = (pcw >> 3) & 1, col = (pcw >> 4) & 3, uv16 = pcw & 1, two = (pcw >> 6) & 1;
     memcpy(&v->x, &p[1], 12);
@@ -344,20 +354,16 @@ static void decode_vertex(TaVertex *v, const u32 *p, const Header *h)
         default: v->base = scale_color(h->faceColor, p[two ? 4 : 6]); break;
         }
         if (two && col == 0) v->base = p[4];
-        return;
+        return 3;
     }
-    if (uv16)
-    {
-        put_bits(&v->u, p[4] & 0xFFFF0000u);
-        put_bits(&v->v, p[4] << 16);
-    }
-    else
-        memcpy(&v->u, &p[4], 8);
+    u32 ub = uv16 ? p[4] & 0xFFFF0000u : p[4], vb = uv16 ? p[4] << 16 : p[5], in = uv_in_range(ub, vb);
+    put_bits(&v->u, ub);
+    put_bits(&v->v, vb);
     if (two)
     {
         if (col == 0) { v->base = p[6]; v->offset = p[7]; }
         else { v->base = scale_color(h->faceColor, p[6]); v->offset = scale_color(h->faceOffset, p[7]); }
-        return;
+        return in;
     }
     switch (col)
     {
@@ -373,6 +379,121 @@ static void decode_vertex(TaVertex *v, const u32 *p, const Header *h)
         v->base = scale_color(h->faceColor, p[6]);
         v->offset = scale_color(h->faceOffset, p[7]);
         break;
+    }
+    return in;
+}
+
+template <u32 TEX, u32 COL, u32 UV16, u32 TWO>
+static EMU_INLINE u32 decode_vertex_k(TaVertex *v, const u32 *p, const Header *h)
+{
+    memcpy(&v->x, &p[1], 12);
+    v->offset = 0;
+    if (!TEX)
+    {
+        put_bits(&v->u, 0);
+        put_bits(&v->v, 0);
+        if (TWO && COL == 0) v->base = p[4];
+        else if (COL == 0) v->base = p[6];
+        else if (COL == 1) v->base = argb_from_floats(fl(p[4]), fl(p[5]), fl(p[6]), fl(p[7]));
+        else v->base = scale_color(h->faceColor, p[TWO ? 4 : 6]);
+        return 3;
+    }
+    u32 ub = UV16 ? p[4] & 0xFFFF0000u : p[4], vb = UV16 ? p[4] << 16 : p[5], in = uv_in_range(ub, vb);
+    put_bits(&v->u, ub);
+    put_bits(&v->v, vb);
+    if (TWO || COL == 0 || COL == 1)
+    {
+        if (COL == 0)
+        {
+            v->base = p[6];
+            v->offset = p[7];
+        }
+        else if (COL == 1 && !TWO)
+        {
+            v->base = argb_from_floats(fl(p[8]), fl(p[9]), fl(p[10]), fl(p[11]));
+            v->offset = argb_from_floats(fl(p[12]), fl(p[13]), fl(p[14]), fl(p[15]));
+        }
+        else
+        {
+            v->base = scale_color(h->faceColor, p[6]);
+            v->offset = scale_color(h->faceOffset, p[7]);
+        }
+        return in;
+    }
+    v->base = scale_color(h->faceColor, p[6]);
+    v->offset = scale_color(h->faceOffset, p[7]);
+    return in;
+}
+
+struct DecodeRun
+{
+    u32 next, uvIn, count;
+    int ended, full;
+};
+
+template <u32 TEX, u32 COL, u32 UV16, u32 TWO>
+static void decode_run(TaScene *s, const u32 *data, u32 words, const Header *h, DecodeRun *o)
+{
+    u32 next = o->next, uvIn = o->uvIn, count = o->count, n = s->vertCount, cap = s->vertCap;
+    TaVertex *verts = s->verts;
+    f32 zMax = s->zMax, zHuge = s->zHuge;
+    o->ended = o->full = 0;
+    while (next + 8 <= words)
+    {
+        const u32 *q = data + next;
+        u32 qpcw = q[0];
+        f32 z;
+        if ((qpcw >> 29) != PARA_VERTEX) break;
+        EMU_PREFETCH(q + 128);
+        if (n == cap)
+        {
+            s->vertCount = n;
+            if (!grow_vertices(s))
+            {
+                o->full = 1;
+                break;
+            }
+            cap = s->vertCap;
+            verts = s->verts;
+        }
+        uvIn &= decode_vertex_k<TEX, COL, UV16, TWO>(&verts[n++], q, h);
+        z = ((const f32 *)q)[3];
+        if (z < 1e6f)
+        {
+            if (z > zMax) zMax = z;
+        }
+        else if (z < 1e37f && z > zHuge)
+            zHuge = z;
+        count++;
+        next += 8;
+        if ((qpcw >> 28) & 1)
+        {
+            o->ended = 1;
+            break;
+        }
+    }
+    s->vertCount = n;
+    s->zMax = zMax;
+    s->zHuge = zHuge;
+    o->next = next;
+    o->uvIn = uvIn;
+    o->count = count;
+}
+
+static void decode_run_of(u32 pcw, TaScene *s, const u32 *data, u32 words, const Header *h, DecodeRun *o)
+{
+    u32 tex = (pcw >> 3) & 1, col = (pcw >> 4) & 3, uv16 = tex ? pcw & 1 : 0, two = (pcw >> 6) & 1;
+    if (col == 3) col = 2;
+    switch ((tex << 4) | (col << 2) | (uv16 << 1) | two)
+    {
+#define DECODE_RUN(t, c, u, w) \
+    case (t << 4) | (c << 2) | (u << 1) | w: decode_run<t, c, u, w>(s, data, words, h, o); break;
+    DECODE_RUN(0, 0, 0, 0) DECODE_RUN(0, 0, 0, 1) DECODE_RUN(0, 1, 0, 0) DECODE_RUN(0, 1, 0, 1)
+    DECODE_RUN(0, 2, 0, 0) DECODE_RUN(0, 2, 0, 1)
+    DECODE_RUN(1, 0, 0, 0) DECODE_RUN(1, 0, 0, 1) DECODE_RUN(1, 0, 1, 0) DECODE_RUN(1, 0, 1, 1)
+    DECODE_RUN(1, 1, 0, 0) DECODE_RUN(1, 1, 0, 1) DECODE_RUN(1, 1, 1, 0) DECODE_RUN(1, 1, 1, 1)
+    DECODE_RUN(1, 2, 0, 0) DECODE_RUN(1, 2, 0, 1) DECODE_RUN(1, 2, 1, 0) DECODE_RUN(1, 2, 1, 1)
+#undef DECODE_RUN
     }
 }
 
@@ -454,6 +575,98 @@ static u32 background_fog(const u32 *regs, u32 tsp, u32 color, f32 invW)
     return (color & 0xFF000000u) | (r << 16) | (g << 8) | b;
 }
 
+struct BgPlane
+{
+    f32 x0, y0, dx1, dy1, dx2, dy2, inv;
+};
+
+static f32 bg_at(const BgPlane *pl, f32 f0, f32 f1, f32 f2, f32 x, f32 y)
+{
+    f32 a, b;
+    if (pl->inv == 0.0f) return f0;
+    a = ((f1 - f0) * pl->dy2 - (f2 - f0) * pl->dy1) * pl->inv;
+    b = (pl->dx1 * (f2 - f0) - pl->dx2 * (f1 - f0)) * pl->inv;
+    return f0 + a * (x - pl->x0) + b * (y - pl->y0);
+}
+
+static u32 bg_color_at(const BgPlane *pl, const u32 *c, f32 x, f32 y)
+{
+    u32 out = 0, sh;
+    for (sh = 0; sh < 32; sh += 8)
+    {
+        f32 f = bg_at(pl, (f32)((c[0] >> sh) & 255), (f32)((c[1] >> sh) & 255), (f32)((c[2] >> sh) & 255), x, y);
+        int k = (int)(f + 0.5f);
+        out |= (u32)(k < 0 ? 0 : k > 255 ? 255 : k) << sh;
+    }
+    return out;
+}
+
+static void add_textured_background(TaScene *s, const u32 *regs, u32 addr, u32 tagReg, u32 isp)
+{
+    u32 skip = (tagReg >> 24) & 7, words = 3 + skip, uv16 = (isp >> 22) & 1, offset = (isp >> 24) & 1;
+    u32 vaddr, k, base[3], offs[3];
+    f32 x[3], y[3], u[3], v[3];
+    static const f32 cx[4] = { 0.0f, 1280.0f, 0.0f, 1280.0f }, cy[4] = { 0.0f, 0.0f, 1024.0f, 1024.0f };
+    BgPlane pl;
+    TaStrip *st;
+    f32 det;
+    if (((tagReg >> 27) & 1) && ((reg_of(regs, 0x005F8074) >> 8) & 1)) words += skip;
+    vaddr = addr + 12 + (tagReg & 7) * words * 4;
+    for (k = 0; k < 3; k++, vaddr += words * 4)
+    {
+        u32 w = 3;
+        x[k] = fl(vram32_read32(vaddr));
+        y[k] = fl(vram32_read32(vaddr + 4));
+        if (uv16)
+        {
+            u32 uv = vram32_read32(vaddr + 12);
+            u[k] = fl(uv & 0xFFFF0000u);
+            v[k] = fl(uv << 16);
+            w = 4;
+        }
+        else
+        {
+            u[k] = fl(vram32_read32(vaddr + 12));
+            v[k] = fl(vram32_read32(vaddr + 16));
+            w = 5;
+        }
+        base[k] = vram32_read32(vaddr + w * 4);
+        offs[k] = offset ? vram32_read32(vaddr + w * 4 + 4) : 0;
+    }
+    pl.x0 = x[0];
+    pl.y0 = y[0];
+    pl.dx1 = x[1] - x[0];
+    pl.dy1 = y[1] - y[0];
+    pl.dx2 = x[2] - x[0];
+    pl.dy2 = y[2] - y[0];
+    det = pl.dx1 * pl.dy2 - pl.dx2 * pl.dy1;
+    pl.inv = det > 1e-6f || det < -1e-6f ? 1.0f / det : 0.0f;
+    while (s->vertCount + 4 > s->vertCap)
+        if (!grow_vertices(s)) return;
+    st = add_strip(s);
+    if (!st) return;
+    st->isp = (isp & 0x07FFFFFFu) | (7u << 29);
+    st->tsp = vram32_read32(addr + 4);
+    st->tcw = vram32_read32(addr + 8);
+    st->pcw = (4u << 29) | (1u << 3) | (offset << 2) | (((isp >> 23) & 1) << 1) | uv16;
+    st->list = TA_LIST_OPAQUE;
+    st->pass = 0;
+    st->first = s->vertCount;
+    st->count = 4;
+    for (k = 0; k < 4; k++)
+    {
+        TaVertex *vt = &s->verts[s->vertCount++];
+        vt->x = cx[k];
+        vt->y = cy[k];
+        vt->z = s->bgDepth;
+        vt->u = bg_at(&pl, u[0], u[1], u[2], cx[k], cy[k]);
+        vt->v = bg_at(&pl, v[0], v[1], v[2], cx[k], cy[k]);
+        vt->base = bg_color_at(&pl, base, cx[k], cy[k]);
+        vt->offset = offset ? bg_color_at(&pl, offs, cx[k], cy[k]) : 0;
+    }
+    note_z(s, s->bgDepth);
+}
+
 static void decode_background(TaScene *s, const u32 *regs)
 {
     u32 tagReg = reg_of(regs, 0x005F808C), base = reg_of(regs, 0x005F8020) & 0x00F00000u;
@@ -464,6 +677,7 @@ static void decode_background(TaScene *s, const u32 *regs)
     s->bgColorFog = background_fog(regs, vram32_read32(addr + 4), s->bgColor, fl(reg_of(regs, 0x005F8088)));
     s->bgDepth = fl(reg_of(regs, 0x005F8088)) - 1e-6f;
     if (!(s->bgDepth >= 1e-11f)) s->bgDepth = 1e-11f;
+    if ((isp >> 25) & 1) add_textured_background(s, regs, addr, tagReg, isp);
 }
 
 int g_ta_trans_always_last;
@@ -487,6 +701,7 @@ void ta_scene_decode(TaScene *s, const u32 *data, u32 words, const u32 *regs)
     while (pos + 8 <= words)
     {
         const u32 *p = data + pos;
+        EMU_PREFETCH(p + 128);
         u32 pcw = p[0], type = pcw >> 29, size = param_words(pcw, list, vertexWords);
         if (pos + size > words) break;
         switch (type)
@@ -571,15 +786,35 @@ void ta_scene_decode(TaScene *s, const u32 *data, u32 words, const u32 *regs)
                 if (h.pass + 1 > s->passes) s->passes = h.pass + 1;
                 strip->first = s->vertCount;
                 strip->count = 0;
+                strip->uvIn = 3;
             }
             {
                 TaVertex *v = add_vertex(s);
                 if (!v) return;
-                decode_vertex(v, p, &h);
+                u32 in = decode_vertex(v, p, &h);
                 note_z(s, v->z);
                 strip->count++;
+                strip->uvIn &= in;
             }
-            if ((pcw >> 28) & 1) strip = NULL;
+            if ((pcw >> 28) & 1)
+            {
+                strip = NULL;
+                break;
+            }
+            if (size == 8)
+            {
+                DecodeRun run;
+                run.next = pos + 8;
+                run.uvIn = strip->uvIn;
+                run.count = strip->count;
+                decode_run_of(h.pcw, s, data, words, &h, &run);
+                strip->uvIn = run.uvIn;
+                strip->count = run.count;
+                if (run.full) return;
+                if (run.ended) strip = NULL;
+                pos = run.next;
+                continue;
+            }
             break;
         case PARA_USER_CLIP:
             h.clipRect = (p[4] & 63) | ((p[5] & 63) << 6) | ((p[6] & 63) << 12) | ((p[7] & 63) << 18);

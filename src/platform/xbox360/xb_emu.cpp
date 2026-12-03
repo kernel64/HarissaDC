@@ -24,6 +24,7 @@
 #include "../../hw/flash.h"
 #include "../../hw/gdrom.h"
 #include "../../hw/maple.h"
+#include "../../hw/modem.h"
 #include "../../hw/pvr.h"
 #include "../../mem/mem.h"
 #include "../../hw/sound_thread.h"
@@ -289,6 +290,7 @@ static const struct { const char *product; u32 pc; } s_countdownLoop[] = {
 
 static const char *const s_wceMsgPoll[] = {
     "T1205N",
+    "T7004D  50",
 };
 
 static int wce_msg_poll_of(const char *product)
@@ -308,6 +310,9 @@ static const char *const s_lateRenderWait[] = {
     "T0015M",
     "T17716N",
     "T15113N",
+    "T3601N",
+    "T15116N",
+    "MK-51033",
 };
 
 static const char *const s_fbReadback[] = {
@@ -322,13 +327,63 @@ static const char *const s_slowCpuWhenBehind[] = {
 
 static const char *const s_noSlowCpuWhenBehind[] = {
     "T1205N",
+    "T7004D  50",
 };
-
-#define DISC_USES_WINDOWS_CE 1u
 
 static const char *const s_slowCpuClimb[] = {
     "T15113N",
 };
+
+static const struct { const char *product; int port; } s_keyboardGame[] = {
+    { "MK-51144", 1 },
+};
+
+static int keyboard_port_of(const char *product)
+{
+    size_t k;
+    for (k = 0; k < sizeof(s_keyboardGame) / sizeof(s_keyboardGame[0]); k++)
+        if (!strcmp(product, s_keyboardGame[k].product)) return s_keyboardGame[k].port;
+    return 0;
+}
+
+static void keyboard_update(const Config *cfg)
+{
+    static int s_user = -1, s_layout = -1;
+    static u8 s_mods, s_keys[6];
+    XINPUT_KEYBOARDSTATE ks;
+    u8 mods, keys[6];
+    int layout = cfg->kbLayout == 2 || (cfg->kbLayout == 0 && XGetLanguage() == XC_LANGUAGE_FRENCH) ? MAPLE_KB_AZERTY : MAPLE_KB_QWERTY;
+    DWORD user, r;
+    for (user = 0; user < 4; user++)
+    {
+        ZeroMemory(&ks, sizeof(ks));
+        r = XInputGetKeyboardState(user, &ks);
+        if (r == ERROR_SUCCESS)
+        {
+            if (s_user != (int)user)
+            {
+                s_user = (int)user;
+                LOG_INFO("[emu] keyboard: the Xbox keyboard of user %lu", user);
+            }
+            s_mods = ks.bModifiers;
+            memcpy(s_keys, ks.HidCodes, sizeof(s_keys));
+        }
+        else if (r != ERROR_EMPTY && (int)user == s_user)
+        {
+            s_mods = 0;
+            memset(s_keys, 0, sizeof(s_keys));
+        }
+    }
+    if (layout != s_layout)
+    {
+        s_layout = layout;
+        LOG_INFO("[emu] keyboard layout: %s", layout == MAPLE_KB_AZERTY ? "AZERTY" : "QWERTY");
+    }
+    mods = s_mods;
+    memcpy(keys, s_keys, sizeof(keys));
+    maple_keyboard_from_layout(layout, &mods, keys);
+    maple_set_keyboard_keys(mods, keys);
+}
 
 static int slow_cpu_climb_of(const char *product)
 {
@@ -338,12 +393,12 @@ static int slow_cpu_climb_of(const char *product)
     return 0;
 }
 
-static int slow_cpu_when_behind_of(const DiscInfo *info)
+static int slow_cpu_when_behind_of(const DiscInfo *info, int wince)
 {
     size_t k;
     for (k = 0; k < sizeof(s_noSlowCpuWhenBehind) / sizeof(s_noSlowCpuWhenBehind[0]); k++)
         if (!strcmp(info->product, s_noSlowCpuWhenBehind[k])) return 0;
-    if (info->peripherals & DISC_USES_WINDOWS_CE) return 1;
+    if (wince) return 1;
     for (k = 0; k < sizeof(s_slowCpuWhenBehind) / sizeof(s_slowCpuWhenBehind[0]); k++)
         if (!strcmp(info->product, s_slowCpuWhenBehind[k])) return 1;
     return 0;
@@ -1326,6 +1381,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     int audioThread = 0;
     int slowCpuWhenBehind = 0;
     int slowCpuClimb = 0;
+    int wince = 0;
     int gunPort = 0;
     int rotateConv = 0, rotatePending = 0, rotateStreak = 0;
     double fps = 0, speed = 0;
@@ -1396,8 +1452,17 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         g_sh4_jit_countdown_pc = countdown_loop_of(info.product);
         g_sh4_tmu_poll_skip = !no_tmu_poll_skip_of(info.product);
         g_sh4_jit_wce_msg_poll = wce_msg_poll_of(info.product);
-        slowCpuWhenBehind = slow_cpu_when_behind_of(&info);
+        wince = disc_info_uses_wince(disc, &info);
+        slowCpuWhenBehind = slow_cpu_when_behind_of(&info, wince);
         slowCpuClimb = slow_cpu_climb_of(info.product);
+        {
+            int kb = cfg.keyboard == 5 ? 0 : cfg.keyboard ? cfg.keyboard : keyboard_port_of(info.product);
+            maple_set_keyboard_port(kb - 1);
+            if (kb) LOG_INFO("[emu] Dreamcast keyboard on port %c", 'A' + kb - 1);
+        }
+        LOG_INFO("[emu] profile: Windows CE %s (header bit %s), SH-4 slowed when behind %s (setting %s), message poll %s",
+                 wince ? "yes" : "no", (info.peripherals & DISC_INFO_USES_WINDOWS_CE) ? "yes" : "no", slowCpuWhenBehind ? "yes" : "no",
+                 cfg.slowCpu == 1 ? "on" : cfg.slowCpu == 2 ? "off" : "auto", g_sh4_jit_wce_msg_poll ? "on" : "off");
         {
             extern int g_xb_exact_depth;
             g_xb_exact_depth = cfg.exactDepth ? cfg.exactDepth == 1 : exact_depth_of(info.product);
@@ -1439,6 +1504,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             message(dev, Tr(T_OUT_OF_MEMORY), Tr(T_OUT_OF_MEMORY_TEXT));
             return XB_EMU_ERROR;
         }
+        { extern int g_xb_raw_vertices; g_xb_raw_vertices = cfg.rawVertices; }
         if (!cfg.gpuRender || xb_pvr_init(dev) != 0) soft_render_install();
         if (sh4_jit_init(xb_codemem_base() + 1024, XB_CODEMEM_BYTES - 4096 - ARM_CODE_BYTES, xb_codemem_flush) != 0)
             LOG_ERROR("[emu] recompiler unavailable");
@@ -1470,6 +1536,8 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     g_sh4_jit_fast_fpu = cfg.fastFpu;
     g_sh4_jit_split = cfg.jitSplit;
     g_sh4_jit_skips = cfg.jitSkips;
+    g_sh4_jit_joins = cfg.jitJoins;
+    { extern int g_sh4_jit_native; g_sh4_jit_native = cfg.jitNative; }
     g_sh4_jit_fastmem = cfg.fastMem;
     if (cfg.useJit && cfg.fastMem && debugger_takes_faults())
     {
@@ -1537,6 +1605,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             region = disc_info_read_file(disc, &di) == 0 ? disc_info_console_region(&di) : -1;
         }
         flash_set_region(region);
+        modem_set_japan(region == 0);
         LOG_INFO("[emu] Sega BIOS, console region %d", region);
     }
     if (!useReal)
@@ -1557,6 +1626,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         else if (!strcmp(ui, "de")) language = HLE_LANG_GERMAN;
         else if (!strcmp(ui, "fr")) language = HLE_LANG_FRENCH;
         else if (!strcmp(ui, "es")) language = HLE_LANG_SPANISH;
+        modem_set_japan(region == HLE_REGION_JAPAN);
         dc_use_hle_bios(region, language);
     }
     disc_set_read_ahead(3);
@@ -1670,7 +1740,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
                 gun_from_xinput(&pad.Gamepad, &mp);
             else
                 pad_from_xinput(&pad.Gamepad, &mp, &cfg, 0);
-            maple_set_pad(0, &mp);
+            maple_set_pad(maple_controller1_port(), &mp);
         }
         {
             DWORD port;
@@ -1678,6 +1748,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             {
                 XINPUT_STATE other;
                 if (cfg.lightGun && (int)port == gunPort) continue;
+                if ((int)port == maple_controller1_port()) continue;
                 if (cfg.lightGun && gunPort == 2 && port == 3)
                 {
                     ZeroMemory(&mp, sizeof(mp));
@@ -1699,6 +1770,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
                 maple_set_pad((int)port, &mp);
             }
         }
+        if (maple_keyboard_port() >= 0) keyboard_update(&cfg);
         rumble_update(&cfg);
         if (s_achOpen) openMenu = 1;
         if (openMenu)

@@ -28,6 +28,9 @@ void config_defaults(Config *c)
     c->fastFpu = 1;
     c->jitSplit = 1;
     c->jitSkips = 1;
+    c->jitJoins = 1;
+    c->jitNative = 1;
+    c->rawVertices = 1;
     {
         int p;
         for (p = 0; p < PAD_PLAYERS; p++)
@@ -231,6 +234,9 @@ static int on_key(void *user, const char *section, const char *key, const char *
     else if (ini_key_is(key, "fastfpu")) c->fastFpu = ini_bool(value, c->fastFpu);
     else if (ini_key_is(key, "jitsplit")) c->jitSplit = ini_bool(value, c->jitSplit);
     else if (ini_key_is(key, "jitskips")) c->jitSkips = ini_bool(value, c->jitSkips);
+    else if (ini_key_is(key, "jitjoins")) c->jitJoins = ini_bool(value, c->jitJoins);
+    else if (ini_key_is(key, "jitnative")) c->jitNative = ini_bool(value, c->jitNative);
+    else if (ini_key_is(key, "rawvertices")) c->rawVertices = ini_bool(value, c->rawVertices);
     else if (pad_key(c, key, value)) {}
     else if (ini_key_is(key, "fxaa")) c->fxaa = ini_bool(value, c->fxaa);
     else if (ini_key_is(key, "sharpen")) c->sharpen = ini_int(value, c->sharpen) & 3;
@@ -262,6 +268,9 @@ static int on_key(void *user, const char *section, const char *key, const char *
     else if (ini_key_is(key, "transsort")) c->transSort = ini_bool(value, c->transSort);
     else if (ini_key_is(key, "modvols")) c->modVols = ini_bool(value, c->modVols);
     else if (ini_key_is(key, "countdown")) c->countdown = ini_key_is(value, "on") || ini_key_is(value, "1") ? 1 : ini_key_is(value, "off") || ini_key_is(value, "0") ? 2 : 0;
+    else if (ini_key_is(key, "kblayout")) c->kbLayout = ini_key_is(value, "qwerty") ? 1 : ini_key_is(value, "azerty") ? 2 : 0;
+    else if (ini_key_is(key, "keyboard"))
+        c->keyboard = ini_key_is(value, "off") || ini_key_is(value, "0") ? 5 : value[0] >= '1' && value[0] <= '4' && !value[1] ? value[0] - '0' : 0;
     else if (ini_key_is(key, "slowcpu")) c->slowCpu = ini_key_is(value, "on") || ini_key_is(value, "1") ? 1 : ini_key_is(value, "off") || ini_key_is(value, "0") ? 2 : 0;
     else if (ini_key_is(key, "palshader")) c->palShader = ini_key_is(value, "on") ? 1 : ini_key_is(value, "off") ? 2 : 0;
     else if (ini_key_is(key, "exactdepth")) c->exactDepth = ini_key_is(value, "on") || ini_key_is(value, "1") ? 1 : ini_key_is(value, "off") || ini_key_is(value, "0") ? 2 : 0;
@@ -393,7 +402,8 @@ int config_write(const Config *c, int withLastGame, char *out, int size)
                           c->biosMode == BIOS_REAL ? "real" : c->biosMode == BIOS_AUTO ? "auto" : "hle", c->audioMs,
                           c->cdRealtime ? "realtime" : "game", c->vmuShared ? "shared" : "game");
             if (r > 0 && n + r < size) n += r;
-            r = _snprintf(out + n, size - n, "slowcpu=%s\r\n", c->slowCpu == 1 ? "on" : c->slowCpu == 2 ? "off" : "auto");
+            r = _snprintf(out + n, size - n, "slowcpu=%s\r\nkblayout=%s\r\n", c->slowCpu == 1 ? "on" : c->slowCpu == 2 ? "off" : "auto",
+                          c->kbLayout == 1 ? "qwerty" : c->kbLayout == 2 ? "azerty" : "auto");
             if (r > 0 && n + r < size) n += r;
         }
     }

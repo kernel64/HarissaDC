@@ -65,6 +65,9 @@ struct Config
     int fastFpu;
     int jitSplit;
     int jitSkips;
+    int jitJoins;
+    int rawVertices;
+    int jitNative;
     int fpuBench;
     char xinput[512];
     char lang[8];
@@ -75,6 +78,8 @@ struct Config
     int transSort;
     int modVols;
     int countdown;
+    int kbLayout;
+    int keyboard;
     int slowCpu;
     int palShader;
     int exactDepth;

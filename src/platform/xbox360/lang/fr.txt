@@ -247,6 +247,7 @@ INPUT_ADDED = %s : %s ajouté
 CLICK = Clic
 N_INPUTS = %d entrées
 RUMBLE = Vibrations
+KB_LAYOUT = Disposition du clavier
 DPAD_FIXED = Croix de la manette Xbox
 HEAD_MORE = OPTIONS
 DPAD_UP = Croix haut

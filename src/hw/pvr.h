@@ -16,6 +16,9 @@ u32 pvr_area4_read(u32 addr, int size);
 void pvr_area4_write(u32 addr, u32 value, int size);
 void pvr_ta_fifo(const u32 *words, u32 n);
 void pvr_ta_sq(const u32 *words);
+u32 *pvr_ta_vertex8(u32 pcw);
+u32 *pvr_ta_vertices8(u32 *n);
+void pvr_ta_vertices8_done(u32 n);
 void pvr_ta_dma(u32 dst, u32 src, u32 len);
 
 u32 pvr_frame_count(void);

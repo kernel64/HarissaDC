@@ -150,6 +150,7 @@ static inline void ppc_fmul(PpcCode *c, u32 t, u32 a, u32 b) { ppc_put(c, ppc_a(
 static inline void ppc_fsel(PpcCode *c, u32 t, u32 a, u32 cc, u32 b) { ppc_put(c, ppc_a(63, t, a, b, cc, 23)); }
 static inline void ppc_fdiv(PpcCode *c, u32 t, u32 a, u32 b) { ppc_put(c, ppc_a(63, t, a, b, 0, 18)); }
 static inline void ppc_fmadd(PpcCode *c, u32 t, u32 a, u32 cc, u32 b) { ppc_put(c, ppc_a(63, t, a, b, cc, 29)); }
+static inline void ppc_fmsub(PpcCode *c, u32 t, u32 a, u32 cc, u32 b) { ppc_put(c, ppc_a(63, t, a, b, cc, 28)); }
 static inline void ppc_fsqrt(PpcCode *c, u32 t, u32 b) { ppc_put(c, ppc_a(63, t, 0, b, 0, 22)); }
 static inline void ppc_frsp(PpcCode *c, u32 t, u32 b) { ppc_put(c, ppc_a(63, t, 0, b, 0, 12)); }
 static inline void ppc_fctiw(PpcCode *c, u32 t, u32 b) { ppc_put(c, ppc_a(63, t, 0, b, 0, 14)); }

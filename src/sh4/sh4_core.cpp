@@ -407,8 +407,10 @@ void sh4_step(void)
     C.cycles--;
     g_sh4_ops[op](op);
     s_abortArmed = 0;
-    if (g_sh4_irq_ready) sh4_irq_check();
+    if (g_sh4_irq_ready && !g_sh4_irq_hold) sh4_irq_check();
 }
+
+int g_sh4_irq_hold;
 
 void sh4_run(s32 cycles)
 {

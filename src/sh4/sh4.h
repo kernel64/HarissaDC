@@ -57,6 +57,9 @@ struct Sh4Ctx
     u32 *jitSq;
     u32 jitSqTag;
     u32 jitSqPa;
+    f64 jitFloatMin2;
+    u32 jitRasTop, jitRasPad;
+    u32 jitRas[64];
 };
 
 extern Sh4Ctx g_sh4;
@@ -68,6 +71,7 @@ void sh4_run(s32 cycles);
 void sh4_break_slice(void);
 #define g_sh4_break g_sh4.breakSlice
 #define g_sh4_irq_ready g_sh4.irqReady
+extern int g_sh4_irq_hold;
 
 void sh4_step(void);
 

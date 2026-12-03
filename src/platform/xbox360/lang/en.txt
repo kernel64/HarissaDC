@@ -257,6 +257,7 @@ INPUT_ADDED = %s: %s added
 CLICK = Click
 N_INPUTS = %d inputs
 RUMBLE = Vibration
+KB_LAYOUT = Keyboard layout
 DPAD_FIXED = Xbox D-pad
 HEAD_MORE = OPTIONS
 DPAD_UP = D-pad up

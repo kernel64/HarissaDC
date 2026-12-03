@@ -43,6 +43,16 @@ Your reports fill this list: open an issue with the game, its format and what yo
 | Knights of Valour: The Seven Spirits | Playable | Console | About 60 fps; true 16:9. |
 | Faster than Speed | Playable | Console | About 60 fps; true 16:9. |
 | DX Game of Life (Jinsei Game) | Playable | Console | 60 fps; needs Sega's BIOS (self-boot CDI). |
+| Dead or Alive 2 | Playable | Console | About 57 fps in fights. |
+| Ecco the Dolphin: Defender of the Future | Playable | Console | 59-60 fps in play and in the intro. |
+| Looney Tunes: Space Race | Slow | Console | Intro at 60 fps, races at about 50. |
+| Speed Devils | Playable | Console | Black screen after the intro fixed. |
+| Soldier of Fortune | Playable | Console | Copyright and logo screens fixed. |
+| Sega GT | Playable | Console | Menus at 30 pictures a second, as on a Dreamcast. |
+| Vanishing Point | Playable | Console | Bands when overtaking fixed. |
+| The Typing of the Dead | Playable | Console | Plays with a USB keyboard. |
+| Tomb Raider Chronicles | Playable | Console | Windows CE game; no longer stops when Lara looks around. |
+| NeoGeo Battle Coliseum | Not working yet | Console | |
 
 Status: **Playable** (can be played through as far as tested), **Starts** (boots and shows
 its menus, gameplay not checked yet), **Slow** (works but below full speed), **Too slow**

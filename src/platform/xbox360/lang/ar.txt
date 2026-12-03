@@ -248,6 +248,7 @@ INPUT_ADDED = %s: تمت إضافة %s
 CLICK = ضغط
 N_INPUTS = %d مدخلات
 RUMBLE = الاهتزاز
+KB_LAYOUT = تخطيط لوحة المفاتيح
 DPAD_FIXED = أزرار الاتجاه في يد Xbox
 HEAD_MORE = خيارات
 DPAD_UP = سهم أعلى

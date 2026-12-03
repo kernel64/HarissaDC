@@ -755,6 +755,8 @@ void aica_state(StateIO *io)
     if (io->loading)
     {
         s_outRead = s_outWrite;
+        if (s_threaded) sched_cancel(s_evSample);
+        else if (!sched_is_scheduled(s_evSample)) sched_after(s_evSample, SAMPLE_CYCLES);
         update_arm_irq();
         update_sh4_irq();
     }

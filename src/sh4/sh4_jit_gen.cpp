@@ -31,7 +31,7 @@
 #define OFF_JCODE ((s32)offsetof(Sh4Ctx, jitCode))
 #define OFF_TEMP(i) ((s32)offsetof(Sh4Ctx, jitTemp) + 4 * (s32)(i))
 #define OFF_TEMP64 ((s32)offsetof(Sh4Ctx, jitTemp64))
-#define OFF_FMIN ((s32)offsetof(Sh4Ctx, jitFloatMin))
+#define OFF_FMIN2 ((s32)offsetof(Sh4Ctx, jitFloatMin2))
 #define OFF_FZERO ((s32)offsetof(Sh4Ctx, jitFloatZero))
 #define OFF_FONE ((s32)offsetof(Sh4Ctx, jitFloatOne))
 #define OFF_FR(i) ((s32)offsetof(Sh4Ctx, fr) + 4 * (s32)(i))
@@ -48,6 +48,8 @@
 #define OFF_SQTAG ((s32)offsetof(Sh4Ctx, jitSqTag))
 #define OFF_SQPA ((s32)offsetof(Sh4Ctx, jitSqPa))
 #define OFF_WHYKEY(i) ((s32)offsetof(Sh4Ctx, jitWhyKey) + 4 * (s32)(i))
+#define OFF_RASTOP ((s32)offsetof(Sh4Ctx, jitRasTop))
+#define OFF_RAS(i) ((s32)offsetof(Sh4Ctx, jitRas) + 4 * (s32)(i))
 extern int g_sh4_jit_count_calls;
 #define FP_UNKNOWN 0xFFFFFFFFu
 enum { R_CYC = 11, R_T = 30, R_CTX = 31 };
@@ -87,6 +89,17 @@ struct SideExit
     s32 cycles;
 };
 
+#define MAX_EDGES 24
+struct JoinEdge
+{
+    u32 at, index;
+    u8 reg[16], fr[16], t;
+    u32 known, knownVal[16];
+    int fpulFr, marked, fdOk, wrote;
+    u32 fp, sqRegs, ocRegs;
+    s32 exitCycles;
+};
+
 struct Gen
 {
     PpcCode *c;
@@ -95,6 +108,7 @@ struct Gen
     u8 fr[16];
     u32 pc;
     int inSlot;
+    int rtsExit;
     const Sh4JitGenInfo *info;
     u32 start;
     u32 firstSub;
@@ -137,6 +151,11 @@ struct Gen
         u32 known, knownVal[16];
         int fpulFr, marked, fdOk;
     } skip;
+    JoinEdge edge[MAX_EDGES];
+    u32 edgeCount;
+    int unreach;
+    const u8 *isSlot;
+    u32 n;
 };
 
 static u32 H(u32 n) { return 14 + n; }
@@ -355,6 +374,7 @@ void sh4_jit_gen_refill_copy(PpcCode *c, u32 *out[2][2])
 }
 
 static u32 *s_exitLookup[3];
+static u32 *s_rtsLookup;
 
 static void gen_exit_lookup(PpcCode *c, int mmu, int md, const u32 *exit)
 {
@@ -493,6 +513,29 @@ static void gen_exit_lookup(PpcCode *c, int mmu, int md, const u32 *exit)
     ppc_b_to(c, exit);
 }
 
+static void gen_rts_lookup(PpcCode *c)
+{
+    u32 miss[2];
+    ppc_lwz(c, 5, OFF_RASTOP, R_CTX);
+    ppc_addi(c, 5, 5, -16);
+    ppc_andi_(c, 5, 5, 255);
+    ppc_stw(c, 5, OFF_RASTOP, R_CTX);
+    ppc_add(c, 6, R_CTX, 5);
+    ppc_ori(c, 0, 3, 1);
+    ppc_lwz(c, 4, OFF_RAS(0), 6);
+    ppc_cmplw(c, 0, 0, 4);
+    miss[0] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_lwz(c, 4, OFF_RAS(1), 6);
+    ppc_cmplw(c, 0, 7, 4);
+    miss[1] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_load_ptr(c, 4, OFF_RAS(2), 6);
+    ppc_mtctr(c, 4);
+    ppc_bctr(c);
+    ppc_patch_here(c, miss[0]);
+    ppc_patch_here(c, miss[1]);
+    ppc_b_to(c, s_exitLookup[0]);
+}
+
 int sh4_jit_gen_trampoline(PpcCode *c, u32 **enter, u32 **exit)
 {
     u32 r;
@@ -514,7 +557,7 @@ int sh4_jit_gen_trampoline(PpcCode *c, u32 **enter, u32 **exit)
     for (r = 0; r < 16; r++) ppc_lfs(c, FH(r), OFF_FR(r), R_CTX);
     ppc_lwz(c, R_CYC, OFF_CYCLES, R_CTX);
     ppc_li(c, R_TC_PAGE, -1);
-    ppc_lfs(c, 30, OFF_FMIN, R_CTX);
+    ppc_lfd(c, 30, OFF_FMIN2, R_CTX);
     ppc_lfs(c, 31, OFF_FZERO, R_CTX);
     ppc_mtctr(c, 3);
     ppc_bctr(c);
@@ -534,6 +577,853 @@ int sh4_jit_gen_trampoline(PpcCode *c, u32 **enter, u32 **exit)
         s_exitLookup[r] = c->buf + c->pos;
         gen_exit_lookup(c, r != 0, r == 2, *exit);
     }
+    s_rtsLookup = c->buf + c->pos;
+    gen_rts_lookup(c);
+    return c->overflow ? -1 : 0;
+}
+
+struct KVert
+{
+    u32 x, y, z, f2, nx, ny, a0, a1, a2, s, t;
+    u32 base;
+    int loadXY;
+    u32 cr;
+    u32 iy;
+    u32 iyAt;
+};
+
+enum { KC8 = 14, KC9 = 15, KC10 = 16, KC12 = 17, KC13 = 18, KC14 = 19, KC15 = 29, KONE = 30, KZERO = 31, KMIN = 13 };
+
+static void kscreen(PpcCode *c, u32 v, u32 d, u32 q, u32 sum, int first)
+{
+    ppc_fmsub(c, d, v, v, KMIN);
+    ppc_fmul(c, q, v, v);
+    ppc_fsel(c, q, d, KZERO, q);
+    if (first) ppc_fmr(c, sum, q);
+    else ppc_fadd(c, sum, sum, q);
+}
+
+static void kvert_fpu(PpcCode *c, const KVert *v)
+{
+#define K(f) ((s32)offsetof(NfK, f))
+    u32 i, k, a[3] = { v->a0, v->a1, v->a2 }, in[4] = { v->x, v->y, v->z, KONE };
+    if (v->loadXY)
+    {
+        ppc_lfs(c, v->x, -8, v->base);
+        ppc_lfs(c, v->y, -4, v->base);
+    }
+    ppc_lfs(c, v->z, 0, v->base);
+    ppc_lfs(c, v->f2, 4, v->base);
+    ppc_lfs(c, v->nx, 8, v->base);
+    ppc_lfs(c, v->ny, 12, v->base);
+    ppc_fadds(c, v->f2, KZERO, v->f2);
+    for (k = 0; k < 4; k++)
+    {
+        for (i = 0; i < 3; i++)
+        {
+            ppc_lfs(c, v->t, K(x[0]) + 4 * (s32)(4 * k + i), 3);
+            if (k == 0) ppc_fmul(c, a[i], v->t, in[k]);
+            else ppc_fmadd(c, a[i], v->t, in[k], a[i]);
+        }
+        if (k == 0) ppc_fmul(c, v->s, v->nx, KC12);
+        if (k == 1) ppc_fmadd(c, v->s, v->ny, KC13, v->s);
+        if (k == 2) ppc_fmadd(c, v->s, v->f2, KC14, v->s);
+        if (k == 3) ppc_fmadd(c, v->s, KZERO, KC15, v->s);
+    }
+    for (i = 0; i < 3; i++) ppc_frsp(c, a[i], a[i]);
+    ppc_frsp(c, v->s, v->s);
+    ppc_fdivs(c, v->x, KONE, v->a0);
+    ppc_fmul(c, v->y, KC8, v->nx);
+    ppc_fmadd(c, v->y, KC9, v->ny, v->y);
+    ppc_fmadd(c, v->y, KC10, v->f2, v->y);
+    ppc_fmadd(c, v->y, KZERO, v->s, v->y);
+    ppc_frsp(c, v->y, v->y);
+    ppc_fcmpu(c, v->cr, v->s, KZERO);
+    kscreen(c, v->a0, v->nx, v->a0, v->a0, 1);
+    kscreen(c, v->a1, v->ny, v->z, v->a0, 0);
+    kscreen(c, v->a2, v->nx, v->t, v->a0, 0);
+    kscreen(c, v->f2, v->ny, v->f2, v->a0, 0);
+    ppc_fmuls(c, v->z, v->a2, v->x);
+    ppc_fmuls(c, v->t, v->a1, v->x);
+    kscreen(c, v->s, v->a1, v->a2, v->a0, 0);
+    kscreen(c, v->x, v->f2, v->nx, v->a0, 0);
+    kscreen(c, v->y, v->a1, v->a2, v->a0, 0);
+    kscreen(c, v->z, v->f2, v->nx, v->a0, 0);
+    kscreen(c, v->t, v->a1, v->a2, v->a0, 0);
+    ppc_fctiwz(c, v->iy, v->y);
+    ppc_stfiwx(c, v->iy, 0, v->iyAt);
+    ppc_fadds(c, v->f2, KC15, v->s);
+    kscreen(c, v->f2, v->nx, v->a1, v->a0, 0);
+#undef K
+}
+
+static void kmerge(PpcCode *c, const PpcCode *a, const PpcCode *b)
+{
+    u32 i = 0, j = 0, bEnd = b->pos - 7;
+    while (i < a->pos || j < bEnd)
+    {
+        if (i < a->pos) ppc_put(c, a->buf[i++]);
+        if (j < bEnd) ppc_put(c, b->buf[j++]);
+    }
+    for (; j < b->pos; j++) ppc_put(c, b->buf[j]);
+}
+
+#define KS_MAX 512
+struct KsIns
+{
+    u32 w;
+    s32 lat;
+    u32 nr, rd[4];
+    s32 wr;
+};
+
+static void ks_decode(u32 w, KsIns *k)
+{
+    u32 op = w >> 26, t = (w >> 21) & 31, a = (w >> 16) & 31, b = (w >> 11) & 31, cc = (w >> 6) & 31;
+    u32 xo5 = (w >> 1) & 31, xo10 = (w >> 1) & 1023;
+    k->w = w;
+    k->nr = 0;
+    k->wr = -1;
+    k->lat = 1;
+    if (op == 48)
+    {
+        k->wr = (s32)t;
+        if (a) k->rd[k->nr++] = 32 + a;
+        k->lat = 4;
+        return;
+    }
+    if ((op == 59 || op == 63) && xo5 >= 18)
+    {
+        k->wr = (s32)t;
+        k->lat = xo5 == 18 ? 30 : 10;
+        switch (xo5)
+        {
+        case 25: k->rd[k->nr++] = a; k->rd[k->nr++] = cc; break;
+        case 28: case 29: case 23: k->rd[k->nr++] = a; k->rd[k->nr++] = b; k->rd[k->nr++] = cc; break;
+        default: k->rd[k->nr++] = a; k->rd[k->nr++] = b; break;
+        }
+        return;
+    }
+    if (op == 63 && (xo10 == 12 || xo10 == 72))
+    {
+        k->wr = (s32)t;
+        k->rd[k->nr++] = b;
+        k->lat = xo10 == 12 ? 10 : 2;
+        return;
+    }
+    if (op == 63 && xo10 == 15)
+    {
+        k->wr = (s32)t;
+        k->rd[k->nr++] = b;
+        k->lat = 10;
+        return;
+    }
+    if (op == 31 && xo10 == 983)
+    {
+        k->rd[k->nr++] = t;
+        if (a) k->rd[k->nr++] = 32 + a;
+        k->rd[k->nr++] = 32 + b;
+        k->lat = 40;
+        return;
+    }
+    if (op == 63 && xo10 == 0)
+    {
+        k->wr = 64 + (s32)(t >> 2);
+        k->rd[k->nr++] = a;
+        k->rd[k->nr++] = b;
+        k->lat = 10;
+        return;
+    }
+    k->lat = -1;
+}
+
+static int ks_merge(PpcCode *c, const PpcCode *a, const PpcCode *b)
+{
+    static KsIns ins[KS_MAX];
+    static s32 ready[KS_MAX], prio[KS_MAX], npred[KS_MAX];
+    static u16 succ[KS_MAX][32];
+    static u8 nsucc[KS_MAX], done[KS_MAX];
+    static s32 lastW[72], lastR[72][64];
+    static u32 nLastR[72];
+    u32 n = 0, i, j, r, issued = 0;
+    s32 cycle = 0;
+    for (i = 0; i < a->pos; i++) ks_decode(a->buf[i], &ins[n++]);
+    for (i = 0; i < b->pos; i++) ks_decode(b->buf[i], &ins[n++]);
+    if (n > KS_MAX) return -1;
+    for (i = 0; i < n; i++)
+        if (ins[i].lat < 0) return -1;
+    for (r = 0; r < 72; r++)
+    {
+        lastW[r] = -1;
+        nLastR[r] = 0;
+    }
+    memset(nsucc, 0, n);
+    for (i = 0; i < n; i++)
+    {
+        npred[i] = 0;
+        ready[i] = 0;
+    }
+#define KS_EDGE(from, to) do { if (nsucc[from] >= 32) return -1; succ[from][nsucc[from]++] = (u16)(to); npred[to]++; } while (0)
+    for (i = 0; i < n; i++)
+    {
+        for (j = 0; j < ins[i].nr; j++)
+        {
+            r = ins[i].rd[j];
+            if (lastW[r] >= 0) KS_EDGE(lastW[r], i);
+        }
+        if (ins[i].wr >= 0)
+        {
+            r = (u32)ins[i].wr;
+            for (j = 0; j < nLastR[r]; j++) KS_EDGE(lastR[r][j], i);
+            if (lastW[r] >= 0) KS_EDGE(lastW[r], i);
+        }
+        for (j = 0; j < ins[i].nr; j++)
+        {
+            r = ins[i].rd[j];
+            if (r >= 32 && r < 64) continue;
+            if (nLastR[r] < 64) lastR[r][nLastR[r]++] = (s32)i;
+            else return -1;
+        }
+        if (ins[i].wr >= 0)
+        {
+            r = (u32)ins[i].wr;
+            lastW[r] = (s32)i;
+            nLastR[r] = 0;
+        }
+    }
+#undef KS_EDGE
+    for (i = n; i-- > 0;)
+    {
+        s32 p = ins[i].lat;
+        for (j = 0; j < nsucc[i]; j++)
+        {
+            s32 q = prio[succ[i][j]] + ins[i].lat;
+            if (q > p) p = q;
+        }
+        prio[i] = p;
+    }
+    memset(done, 0, n);
+    while (issued < n)
+    {
+        s32 best = -1;
+        for (i = 0; i < n; i++)
+            if (!done[i] && npred[i] == 0 && ready[i] <= cycle && (best < 0 || prio[i] > prio[best])) best = (s32)i;
+        if (best < 0)
+        {
+            cycle++;
+            continue;
+        }
+        ppc_put(c, ins[best].w);
+        done[best] = 1;
+        issued++;
+        for (j = 0; j < nsucc[best]; j++)
+        {
+            u32 s = succ[best][j];
+            s32 at = cycle + 1, k2;
+            for (k2 = 0; k2 < (s32)ins[s].nr; k2++)
+                if (ins[best].wr >= 0 && ins[s].rd[k2] == (u32)ins[best].wr) at = cycle + ins[best].lat;
+            if (at > ready[s]) ready[s] = at;
+            npred[s]--;
+        }
+        cycle++;
+    }
+    return 0;
+}
+
+int sh4_jit_gen_doa2_kernel(PpcCode *c, u32 **entry, int ram)
+{
+    const u32 qmask = ram ? 0x0000001Fu : 0x0380001Fu;
+    enum { ST = 3, GN = 14, GR8 = 15, GR2 = 16, GLEFT = 17, GTA = 18, GSQ = 19, G0 = 20, G1 = 21, G3 = 22, G4 = 23,
+           G5 = 24, G6 = 25, G7 = 26, G14 = 27, GFP = 28, GRAN = 29, GLIM = 30, GRAM = 31 };
+    enum { FC8 = 14, FC9 = 15, FC10 = 16, FC12 = 17, FC13 = 18, FC14 = 19, F4 = 20, F5 = 21, F0 = 22, F1 = 23, F2 = 24,
+           F3 = 25, F6 = 26, F7 = 27, F11 = 28, FC15 = 29, FONE = 30, FZERO = 31, FMIN = 13 };
+#define K(f) ((s32)offsetof(NfK, f))
+    u32 r, exitA[16], nExit = 0, top, pathB, joinAB, gt, joinGt, noLoad, abortA[16], nAbort = 0, k, i;
+    u32 toSingle[64], nSingle = 0;
+    *entry = c->buf + c->pos;
+#if defined(SH4_JIT_ABI_XBOX)
+    ppc_stwu(c, 1, -FRAME, 1);
+#else
+    ppc_stdu(c, 1, -FRAME, 1);
+#endif
+    for (r = 14; r < 32; r++) ppc_std(c, r, SAVE_SLOT(r), 1);
+    for (r = 14; r < 32; r++) ppc_stfd(c, r, FSAVE_SLOT(r), 1);
+    ppc_lwz(c, G0, K(r0), ST);
+    ppc_lwz(c, G1, K(r1), ST);
+    ppc_lwz(c, G3, K(r3), ST);
+    ppc_lwz(c, G4, K(r4), ST);
+    ppc_lwz(c, G5, K(r5), ST);
+    ppc_lwz(c, G6, K(r6), ST);
+    ppc_lwz(c, G7, K(r7), ST);
+    ppc_lwz(c, G14, K(r14), ST);
+    ppc_lwz(c, GFP, K(fpul), ST);
+    ppc_lwz(c, GRAN, K(ran), ST);
+    ppc_lwz(c, GLIM, K(limit), ST);
+    ppc_lwz(c, GR2, K(r2), ST);
+    ppc_lwz(c, GR8, K(r8), ST);
+    ppc_lwz(c, GLEFT, K(taLeft), ST);
+    ppc_load_ptr(c, GRAM, K(ram), ST);
+    ppc_load_ptr(c, GSQ, K(sq), ST);
+    ppc_load_ptr(c, GTA, K(ta), ST);
+    ppc_li(c, GN, 0);
+    ppc_lfs(c, F0, K(f[0]), ST);
+    ppc_lfs(c, F1, K(f[1]), ST);
+    ppc_lfs(c, F2, K(f[2]), ST);
+    ppc_lfs(c, F3, K(f[3]), ST);
+    ppc_lfs(c, F4, K(f[4]), ST);
+    ppc_lfs(c, F5, K(f[5]), ST);
+    ppc_lfs(c, F6, K(f[6]), ST);
+    ppc_lfs(c, F7, K(f[7]), ST);
+    ppc_lfs(c, F11, K(f[8]), ST);
+    ppc_lfs(c, FC8, K(c[0]), ST);
+    ppc_lfs(c, FC9, K(c[1]), ST);
+    ppc_lfs(c, FC10, K(c[2]), ST);
+    ppc_lfs(c, FC12, K(c[3]), ST);
+    ppc_lfs(c, FC13, K(c[4]), ST);
+    ppc_lfs(c, FC14, K(c[5]), ST);
+    ppc_lfs(c, FC15, K(c[6]), ST);
+    ppc_lfs(c, FONE, K(one), ST);
+    ppc_lfs(c, FZERO, K(zero), ST);
+    ppc_lfd(c, FMIN, K(fmin2), ST);
+
+    top = c->pos;
+    {
+        static const KVert va = { 20, 21, 22, 23, 24, 25, 26, 27, 28, 12, 11, 7, 0, 1, 21, 5 };
+        static const KVert vb = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 8, 1, 7, 28, 9 };
+        u32 bufA[512], bufB[512];
+        PpcCode ca, cb;
+        u32 gtA, doneA, gtB, doneB, j;
+#define TO_SINGLE(bo, cr, bit) (toSingle[nSingle++] = ppc_bc_fwd(c, (bo), (cr), (bit)))
+#define SPAN(reg, len, host, add) do { \
+        ppc_lis(c, 4, 0x1C00); ppc_ori(c, 4, 4, 3); ppc_xoris(c, 5, (reg), 0x0C00); ppc_and_(c, 5, 5, 4); \
+        TO_SINGLE(4, 0, PPC_EQ); \
+        ppc_lis(c, 4, (s32)(s16)0xE000); ppc_cmplw(c, 0, (reg), 4); TO_SINGLE(4, 0, PPC_LT); \
+        ppc_rlwinm(c, 5, (reg), 0, 8, 31); ppc_li32u(c, 4, 0x01000000u - (len)); ppc_cmplw(c, 0, 5, 4); \
+        TO_SINGLE(12, 0, PPC_GT); \
+        ppc_add(c, (host), GRAM, 5); if (add) ppc_addi(c, (host), (host), (add)); } while (0)
+        ppc_cmpwi(c, 0, G3, 1);
+        TO_SINGLE(12, 0, PPC_EQ);
+        ppc_cmpwi(c, 0, G3, 2);
+        TO_SINGLE(12, 0, PPC_EQ);
+        ppc_cmplwi(c, 0, GLEFT, 2);
+        TO_SINGLE(12, 0, PPC_LT);
+        ppc_addi(c, 4, GRAN, 54);
+        ppc_cmpw(c, 0, 4, GLIM);
+        TO_SINGLE(4, 0, PPC_LT);
+        ppc_addi(c, 9, G6, 32);
+        ppc_rlwinm(c, 10, 9, 6, 26, 31);
+        ppc_cmplwi(c, 0, 10, 0x38);
+        TO_SINGLE(4, 0, PPC_EQ);
+        ppc_addi(c, 10, G6, 64);
+        ppc_rlwinm(c, 10, 10, 6, 26, 31);
+        ppc_cmplwi(c, 0, 10, 0x38);
+        TO_SINGLE(4, 0, PPC_EQ);
+        ppc_li32u(c, 10, qmask);
+        ppc_and_(c, 10, 9, 10);
+        TO_SINGLE(4, 0, PPC_EQ);
+        ppc_addi(c, 10, G6, 64);
+        ppc_li32u(c, 11, qmask);
+        ppc_and_(c, 10, 10, 11);
+        TO_SINGLE(4, 0, PPC_EQ);
+        SPAN(G14, 24, 7, 0);
+        SPAN(G4, 8, 6, 0);
+        ppc_lwz(c, 10, 0, 6);
+        ppc_lwz(c, 11, 4, 6);
+        ppc_andi_(c, 0, 10, 1);
+        ppc_cmpwi(c, 5, 0, 0);
+        ppc_addi(c, 12, G4, 8);
+        {
+            u32 a = ppc_bc_fwd(c, 4, 5, PPC_EQ), jn;
+            ppc_add(c, 11, 11, 12);
+            jn = ppc_b_fwd(c);
+            ppc_patch_here(c, a);
+            ppc_mr(c, 11, G4);
+            ppc_addi(c, 12, 12, 24);
+            ppc_patch_here(c, jn);
+        }
+        SPAN(11, 32, 8, 8);
+        SPAN(12, 8, 6, 0);
+        ppc_lwz(c, 0, 0, 6);
+        ppc_lwz(c, 4, 4, 6);
+        ppc_stw(c, 0, K(pFlagsB), ST);
+        ppc_andi_(c, 9, 0, 1);
+        ppc_cmpwi(c, 6, 9, 0);
+        ppc_addi(c, 9, 12, 8);
+        {
+            u32 a = ppc_bc_fwd(c, 4, 6, PPC_EQ), jn;
+            ppc_add(c, 4, 4, 9);
+            jn = ppc_b_fwd(c);
+            ppc_patch_here(c, a);
+            ppc_mr(c, 4, 12);
+            ppc_addi(c, 9, 9, 24);
+            ppc_patch_here(c, jn);
+        }
+        ppc_stw(c, 9, K(pR4), ST);
+        ppc_stw(c, 4, K(pR14), ST);
+        ppc_mr(c, 12, 4);
+        SPAN(12, 8, 6, 0);
+        ca.buf = bufA; ca.pos = 0; ca.cap = 512; ca.overflow = 0;
+        cb.buf = bufB; cb.pos = 0; cb.cap = 512; cb.overflow = 0;
+        ppc_addi(c, 5, ST, K(tmp));
+        ppc_addi(c, 9, ST, K(pFpul));
+        kvert_fpu(&ca, &va);
+        kvert_fpu(&cb, &vb);
+        if (ks_merge(c, &ca, &cb) != 0)
+        {
+            LOG_WARN("[jit] vertex kernel: its FPU code interleaved unscheduled");
+            kmerge(c, &ca, &cb);
+        }
+        gtA = ppc_bc_fwd(c, 12, va.cr, PPC_GT);
+        ppc_fmr(c, va.f2, KC15);
+        ppc_fmr(c, va.s, KZERO);
+        ppc_li(c, 10, 43);
+        {
+            u32 a = ppc_bc_fwd(c, 12, 5, PPC_EQ);
+            ppc_li(c, 10, 44);
+            ppc_patch_here(c, a);
+        }
+        doneA = ppc_b_fwd(c);
+        ppc_patch_here(c, gtA);
+        ppc_fmr(c, va.s, KZERO);
+        ppc_li(c, 10, 51);
+        ppc_lwz(c, 4, K(tmp), ST);
+        ppc_cmpw(c, 0, 4, GR2);
+        j = ppc_bc_fwd(c, 4, 0, PPC_GT);
+        ppc_rlwinm(c, 5, 4, 2, 0, 29);
+        ppc_add(c, 5, GR8, 5);
+        ppc_lis(c, 4, 0x1C00);
+        ppc_ori(c, 4, 4, 3);
+        ppc_xoris(c, 9, 5, 0x0C00);
+        ppc_and_(c, 9, 9, 4);
+        TO_SINGLE(4, 0, PPC_EQ);
+        ppc_lis(c, 4, (s32)(s16)0xE000);
+        ppc_cmplw(c, 0, 5, 4);
+        TO_SINGLE(4, 0, PPC_LT);
+        ppc_rlwinm(c, 5, 5, 0, 8, 31);
+        ppc_lfsx(c, va.s, GRAM, 5);
+        ppc_li(c, 10, 54);
+        ppc_patch_here(c, j);
+        ppc_patch_here(c, doneA);
+        gtB = ppc_bc_fwd(c, 12, vb.cr, PPC_GT);
+        ppc_fmr(c, vb.f2, KC15);
+        ppc_fmr(c, vb.s, KZERO);
+        ppc_lwz(c, 4, K(c[6]), ST);
+        ppc_stw(c, 4, K(pFpul), ST);
+        ppc_lwz(c, 4, K(pFlagsB), ST);
+        ppc_stw(c, 4, K(pR0), ST);
+        ppc_li(c, 12, 43);
+        {
+            u32 a = ppc_bc_fwd(c, 12, 6, PPC_EQ);
+            ppc_li(c, 12, 44);
+            ppc_patch_here(c, a);
+        }
+        doneB = ppc_b_fwd(c);
+        ppc_patch_here(c, gtB);
+        ppc_fmr(c, vb.s, KZERO);
+        ppc_li(c, 12, 51);
+        ppc_lwz(c, 4, K(pFpul), ST);
+        ppc_rlwinm(c, 5, 4, 2, 0, 29);
+        ppc_stw(c, 5, K(pR0), ST);
+        ppc_cmpw(c, 0, 4, GR2);
+        j = ppc_bc_fwd(c, 4, 0, PPC_GT);
+        ppc_add(c, 5, GR8, 5);
+        ppc_lis(c, 4, 0x1C00);
+        ppc_ori(c, 4, 4, 3);
+        ppc_xoris(c, 9, 5, 0x0C00);
+        ppc_and_(c, 9, 9, 4);
+        TO_SINGLE(4, 0, PPC_EQ);
+        ppc_lis(c, 4, (s32)(s16)0xE000);
+        ppc_cmplw(c, 0, 5, 4);
+        TO_SINGLE(4, 0, PPC_LT);
+        ppc_rlwinm(c, 5, 5, 0, 8, 31);
+        ppc_lfsx(c, vb.s, GRAM, 5);
+        ppc_li(c, 12, 54);
+        ppc_patch_here(c, j);
+        ppc_patch_here(c, doneB);
+        ppc_fadd(c, va.a0, va.a0, vb.a0);
+        ppc_fcmpu(c, 0, va.a0, KZERO);
+        TO_SINGLE(4, 0, PPC_EQ);
+        ppc_lfs(c, va.nx, 16, 7);
+        ppc_lfs(c, va.ny, 20, 7);
+        ppc_lfs(c, vb.nx, 16, 8);
+        ppc_lfs(c, vb.ny, 20, 8);
+        for (j = 0; j < 2; j++)
+        {
+            const KVert *v = j ? &vb : &va;
+            ppc_addi(c, 4, G6, 32 * (s32)j);
+            ppc_addi(c, 9, G6, 32 * (s32)(j + 1));
+            ppc_rlwinm(c, 9, 9, 0, 26, 26);
+            ppc_add(c, 9, GSQ, 9);
+            ppc_stw(c, 4, 0, 9);
+            ppc_stfs(c, v->t, 4, 9);
+            ppc_stfs(c, v->z, 8, 9);
+            ppc_stfs(c, v->x, 12, 9);
+            ppc_stfs(c, v->nx, 16, 9);
+            ppc_stfs(c, v->ny, 20, 9);
+            ppc_stfs(c, v->f2, 24, 9);
+            ppc_stfs(c, v->s, 28, 9);
+#if defined(SH4_JIT_ABI_XBOX)
+            if (!ram)
+            {
+                u32 notLine, few;
+                ppc_andi_(c, 5, GTA, 127);
+                notLine = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+                ppc_cmplwi(c, 0, GLEFT, 4 + j);
+                few = ppc_bc_fwd(c, 12, 0, PPC_LT);
+                ppc_put(c, 0x7C2007ECu | (GTA << 11));
+                ppc_patch_here(c, notLine);
+                ppc_patch_here(c, few);
+            }
+#endif
+            ppc_stw(c, 4, 0, GTA);
+            ppc_stfs(c, v->t, 4, GTA);
+            ppc_stfs(c, v->z, 8, GTA);
+            ppc_stfs(c, v->x, 12, GTA);
+            ppc_stfs(c, v->nx, 16, GTA);
+            ppc_stfs(c, v->ny, 20, GTA);
+            ppc_stfs(c, v->f2, 24, GTA);
+            ppc_stfs(c, v->s, 28, GTA);
+            ppc_addi(c, GTA, GTA, 32);
+        }
+        ppc_lfs(c, 20, 0, 6);
+        ppc_lfs(c, 21, 4, 6);
+        ppc_addi(c, GLEFT, GLEFT, -2);
+        ppc_addi(c, GN, GN, 2);
+        ppc_add(c, GRAN, GRAN, 10);
+        ppc_add(c, GRAN, GRAN, 12);
+        ppc_addi(c, G1, 11, 24);
+        ppc_addi(c, G3, G3, -2);
+        ppc_lwz(c, G4, K(pR4), ST);
+        ppc_addi(c, G5, G5, 64);
+        ppc_addi(c, G7, G6, 32);
+        ppc_addi(c, G6, G6, 64);
+        ppc_lwz(c, G14, K(pR14), ST);
+        ppc_addi(c, G14, G14, 8);
+        ppc_lwz(c, GFP, K(pFpul), ST);
+        ppc_lwz(c, G0, K(pR0), ST);
+        ppc_stw(c, G0, K(r0), ST);
+        ppc_stw(c, G1, K(r1), ST);
+        ppc_stw(c, G3, K(r3), ST);
+        ppc_stw(c, G4, K(r4), ST);
+        ppc_stw(c, G5, K(r5), ST);
+        ppc_stw(c, G6, K(r6), ST);
+        ppc_stw(c, G7, K(r7), ST);
+        ppc_stw(c, G14, K(r14), ST);
+        ppc_stw(c, GFP, K(fpul), ST);
+        ppc_stw(c, GRAN, K(ran), ST);
+        ppc_li(c, 4, 0);
+        ppc_stw(c, 4, K(t), ST);
+        ppc_stfs(c, vb.nx, K(f[0]), ST);
+        ppc_stfs(c, vb.ny, K(f[1]), ST);
+        ppc_stfs(c, vb.f2, K(f[2]), ST);
+        ppc_stfs(c, vb.s, K(f[3]), ST);
+        ppc_stfs(c, 20, K(f[4]), ST);
+        ppc_stfs(c, 21, K(f[5]), ST);
+        ppc_stfs(c, vb.z, K(f[6]), ST);
+        ppc_stfs(c, vb.x, K(f[7]), ST);
+        ppc_stfs(c, vb.y, K(f[8]), ST);
+        ppc_stw(c, GN, K(done), ST);
+        ppc_b_to(c, c->buf + top);
+#undef SPAN
+#undef TO_SINGLE
+    }
+    for (k = 0; k < nSingle; k++) ppc_patch_here(c, toSingle[k]);
+    ppc_cmpw(c, 0, GRAN, GLIM);
+    exitA[nExit++] = ppc_bc_fwd(c, 4, 0, PPC_LT);
+    ppc_cmpwi(c, 6, G3, 1);
+    ppc_cmpwi(c, 0, GLEFT, 0);
+    exitA[nExit++] = ppc_bc_fwd(c, 12, 0, PPC_EQ);
+    ppc_lis(c, 5, 0x1C00);
+    ppc_ori(c, 5, 5, 3);
+    ppc_lis(c, 6, 0x0C00);
+    ppc_xor(c, 4, G14, 6);
+    ppc_and_(c, 4, 4, 5);
+    ppc_xor(c, 9, G4, 6);
+    ppc_and(c, 9, 9, 5);
+    ppc_or_(c, 4, 4, 9);
+    exitA[nExit++] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_lis(c, 5, (s32)(s16)0xE000);
+    ppc_cmplw(c, 0, G14, 5);
+    ppc_cmplw(c, 1, G4, 5);
+    ppc_rlwinm(c, 7, G14, 0, 8, 31);
+    ppc_rlwinm(c, 8, G4, 0, 8, 31);
+    ppc_li32u(c, 9, 0x00FFFFE8);
+    ppc_li32u(c, 10, 0x00FFFFF0);
+    exitA[nExit++] = ppc_bc_fwd(c, 4, 0, PPC_LT);
+    ppc_cmplw(c, 0, 7, 9);
+    exitA[nExit++] = ppc_bc_fwd(c, 4, 1, PPC_LT);
+    ppc_cmplw(c, 1, 8, 10);
+    exitA[nExit++] = ppc_bc_fwd(c, 12, 0, PPC_GT);
+    exitA[nExit++] = ppc_bc_fwd(c, 12, 1, PPC_GT);
+    ppc_add(c, 7, GRAM, 7);
+    ppc_add(c, 8, GRAM, 8);
+    {
+        u32 notEnd = ppc_bc_fwd(c, 4, 6, PPC_EQ), j;
+        ppc_lwz(c, 10, 0, 8);
+        ppc_cmpwi(c, 0, 10, 0);
+        exitA[nExit++] = ppc_bc_fwd(c, 4, 0, PPC_GT);
+        ppc_andi_(c, 10, 10, 128);
+        exitA[nExit++] = ppc_bc_fwd(c, 12, 0, PPC_EQ);
+        ppc_lwz(c, 10, 4, 8);
+        ppc_cmpwi(c, 0, 10, 0);
+        exitA[nExit++] = ppc_bc_fwd(c, 12, 0, PPC_EQ);
+        ppc_addi(c, 8, 8, 8);
+        j = ppc_b_fwd(c);
+        ppc_patch_here(c, notEnd);
+        ppc_patch_here(c, j);
+    }
+    ppc_addi(c, 9, G6, 32);
+    ppc_rlwinm(c, 10, 9, 6, 26, 31);
+    ppc_cmplwi(c, 0, 10, 0x38);
+    exitA[nExit++] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_li32u(c, 10, qmask);
+    ppc_and_(c, 10, 9, 10);
+    exitA[nExit++] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_rlwinm(c, 10, 9, 0, 26, 26);
+    ppc_add(c, 9, GSQ, 10);
+
+    ppc_lfs(c, F6, 0, 7);
+    ppc_lfs(c, F7, 4, 7);
+    ppc_lfs(c, F0, 8, 7);
+    ppc_lfs(c, F1, 12, 7);
+    ppc_lwz(c, 10, 0, 8);
+    ppc_lwz(c, 11, 4, 8);
+    ppc_fadds(c, F2, FZERO, F7);
+    ppc_fmul(c, 8, F0, FC12);
+    ppc_fmul(c, 9, F1, FC13);
+    ppc_fmul(c, 11, FZERO, FC15);
+    for (k = 0; k < 4; k++)
+    {
+        static const u32 prod[3] = { 12, F3, F11 };
+        u32 v = k == 0 ? F4 : k == 1 ? F5 : k == 2 ? F6 : FONE;
+        for (i = 0; i < 3; i++) ppc_lfs(c, 4 + i, K(x[0]) + 4 * (s32)(4 * k + i), ST);
+        for (i = 0; i < 3; i++) ppc_fmul(c, k ? prod[i] : i, 4 + i, v);
+        if (k == 0) ppc_fadd(c, 7, 8, 9);
+        if (k == 1) ppc_fmul(c, 10, F2, FC14);
+        if (k == 2) ppc_fadd(c, 7, 7, 10);
+        if (k == 3) ppc_fadd(c, 7, 7, 11);
+        if (k)
+            for (i = 0; i < 3; i++) ppc_fadd(c, i, i, prod[i]);
+    }
+    for (i = 0; i < 3; i++) ppc_frsp(c, i, i);
+    ppc_frsp(c, F3, 7);
+    ppc_fdivs(c, F7, FONE, 0);
+    ppc_fmul(c, 8, FC8, F0);
+    ppc_fmul(c, 9, FC9, F1);
+    ppc_fmul(c, 10, FC10, F2);
+    ppc_fmul(c, 11, FZERO, F3);
+    ppc_fmsub(c, 4, F2, F2, FMIN);
+    ppc_fmsub(c, 5, 0, 0, FMIN);
+    ppc_fmsub(c, 6, 1, 1, FMIN);
+    ppc_fmsub(c, 7, 2, 2, FMIN);
+    ppc_fadd(c, 3, 8, 9);
+    ppc_fmul(c, 8, F2, F2);
+    ppc_fmul(c, 9, 0, 0);
+    ppc_fadd(c, 3, 3, 10);
+    ppc_fmul(c, 10, 1, 1);
+    ppc_fadd(c, 3, 3, 11);
+    ppc_fmul(c, 11, 2, 2);
+    for (i = 0; i < 4; i++) ppc_fsel(c, 4 + i, 4 + i, FZERO, 8 + i);
+    ppc_fcmpu(c, 1, F3, FZERO);
+    ppc_frsp(c, F11, 3);
+    ppc_fadd(c, 4, 4, 5);
+    ppc_fadd(c, 6, 6, 7);
+    ppc_fadd(c, 4, 4, 6);
+    ppc_fmuls(c, F6, 2, F7);
+    ppc_fmuls(c, F5, 1, F7);
+    ppc_andi_(c, 12, 10, 1);
+    ppc_cmpwi(c, 5, 12, 0);
+    ppc_addi(c, 12, G4, 8);
+    {
+        u32 notEnd = ppc_bc_fwd(c, 4, 6, PPC_EQ);
+        ppc_addi(c, 12, 12, 8);
+        ppc_patch_here(c, notEnd);
+    }
+    pathB = ppc_bc_fwd(c, 4, 5, PPC_EQ);
+    ppc_add(c, 11, 11, 12);
+    joinAB = ppc_b_fwd(c);
+    ppc_patch_here(c, pathB);
+    ppc_addi(c, 11, 12, -8);
+    ppc_addi(c, 12, 12, 24);
+    ppc_patch_here(c, joinAB);
+    ppc_fmsub(c, 5, F3, F3, FMIN);
+    ppc_fmsub(c, 6, F7, F7, FMIN);
+    ppc_fmsub(c, 7, F11, F11, FMIN);
+    ppc_fmsub(c, 8, F6, F6, FMIN);
+    ppc_fmul(c, 9, F3, F3);
+    ppc_fmul(c, 10, F7, F7);
+    ppc_fmul(c, 0, F11, F11);
+    ppc_fmul(c, 1, F6, F6);
+    ppc_fsel(c, 5, 5, FZERO, 9);
+    ppc_fsel(c, 6, 6, FZERO, 10);
+    ppc_fsel(c, 7, 7, FZERO, 0);
+    ppc_fsel(c, 8, 8, FZERO, 1);
+    ppc_lis(c, 5, 0x1C00);
+    ppc_ori(c, 5, 5, 3);
+    ppc_lis(c, 6, 0x0C00);
+    ppc_xor(c, 6, 11, 6);
+    ppc_and_(c, 6, 6, 5);
+    abortA[nAbort++] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_lis(c, 5, (s32)(s16)0xE000);
+    ppc_cmplw(c, 0, 11, 5);
+    abortA[nAbort++] = ppc_bc_fwd(c, 4, 0, PPC_LT);
+    ppc_rlwinm(c, 6, 11, 0, 8, 31);
+    ppc_li32u(c, 5, 0x00FFFFF8);
+    ppc_cmplw(c, 0, 6, 5);
+    abortA[nAbort++] = ppc_bc_fwd(c, 12, 0, PPC_GT);
+    ppc_add(c, 6, GRAM, 6);
+    ppc_li(c, 5, 512);
+    ppc_dcbt(c, 6, 5);
+    ppc_rlwinm(c, 4, 12, 0, 8, 31);
+    ppc_add(c, 4, GRAM, 4);
+    ppc_dcbt(c, 4, 5);
+    ppc_fadd(c, 5, 5, 6);
+    ppc_fadd(c, 7, 7, 8);
+    gt = ppc_bc_fwd(c, 12, 1, PPC_GT);
+    ppc_fmr(c, F2, FC15);
+    ppc_fmr(c, F3, FZERO);
+    ppc_lwz(c, GFP, K(c[6]), ST);
+    ppc_mr(c, G0, 10);
+    ppc_li(c, 0, 43);
+    ppc_fmr(c, 8, FZERO);
+    ppc_fmr(c, 9, FZERO);
+    joinGt = ppc_b_fwd(c);
+    ppc_patch_here(c, gt);
+    ppc_fadds(c, F2, FC15, F3);
+    ppc_fctiwz(c, 0, F11);
+    ppc_addi(c, 5, ST, K(tmp));
+    ppc_stfiwx(c, 0, 0, 5);
+    ppc_fmsub(c, 8, F2, F2, FMIN);
+    ppc_fmul(c, 9, F2, F2);
+    ppc_fmr(c, F3, FZERO);
+    ppc_fsel(c, 8, 8, FZERO, 9);
+    ppc_fmr(c, 9, FZERO);
+    ppc_lwz(c, GFP, K(tmp), ST);
+    ppc_rlwinm(c, G0, GFP, 2, 0, 29);
+    ppc_li(c, 0, 51);
+    ppc_cmpw(c, 0, GFP, GR2);
+    noLoad = ppc_bc_fwd(c, 4, 0, PPC_GT);
+    ppc_add(c, 5, GR8, G0);
+    ppc_lis(c, 4, 0x1C00);
+    ppc_ori(c, 4, 4, 3);
+    ppc_xoris(c, 10, 5, 0x0C00);
+    ppc_and_(c, 10, 10, 4);
+    abortA[nAbort++] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_lis(c, 4, (s32)(s16)0xE000);
+    ppc_cmplw(c, 0, 5, 4);
+    abortA[nAbort++] = ppc_bc_fwd(c, 4, 0, PPC_LT);
+    ppc_rlwinm(c, 5, 5, 0, 8, 31);
+    ppc_lfsx(c, F3, GRAM, 5);
+    ppc_li(c, 0, 54);
+    ppc_patch_here(c, noLoad);
+    ppc_patch_here(c, joinGt);
+    ppc_cmpwi(c, 0, 0, 43);
+    {
+        u32 notC38 = ppc_bc_fwd(c, 4, 0, PPC_EQ), notB = ppc_bc_fwd(c, 12, 5, PPC_EQ), notEnd;
+        ppc_li(c, 0, 44);
+        ppc_patch_here(c, notC38);
+        ppc_patch_here(c, notB);
+        notEnd = ppc_bc_fwd(c, 4, 6, PPC_EQ);
+        ppc_li(c, 4, 9);
+        ppc_add(c, 0, 0, 4);
+        ppc_patch_here(c, notEnd);
+    }
+    ppc_fmsub(c, 10, F5, F5, FMIN);
+    ppc_fmul(c, 11, F5, F5);
+    ppc_fadd(c, 4, 4, 5);
+    ppc_fsel(c, 10, 10, FZERO, 11);
+    ppc_fadd(c, 4, 4, 7);
+    ppc_fadd(c, 8, 8, 10);
+    ppc_fadd(c, 4, 4, 8);
+    ppc_fcmpu(c, 0, 4, FZERO);
+    abortA[nAbort++] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_lfs(c, F0, 16, 7);
+    ppc_lfs(c, F1, 20, 7);
+    ppc_mr(c, 4, G6);
+    {
+        u32 notEnd = ppc_bc_fwd(c, 4, 6, PPC_EQ);
+        ppc_addi(c, 4, G6, 64);
+        ppc_srawi(c, 4, 4, 1);
+        ppc_patch_here(c, notEnd);
+    }
+    ppc_stw(c, 4, 0, 9);
+    ppc_stfs(c, F5, 4, 9);
+    ppc_stfs(c, F6, 8, 9);
+    ppc_stfs(c, F7, 12, 9);
+    ppc_stfs(c, F0, 16, 9);
+    ppc_stfs(c, F1, 20, 9);
+    ppc_stfs(c, F2, 24, 9);
+    ppc_stfs(c, F3, 28, 9);
+#if defined(SH4_JIT_ABI_XBOX)
+    if (!ram)
+    {
+        u32 notLine, few;
+        ppc_andi_(c, 5, GTA, 127);
+        notLine = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+        ppc_cmplwi(c, 0, GLEFT, 4);
+        few = ppc_bc_fwd(c, 12, 0, PPC_LT);
+        ppc_put(c, 0x7C2007ECu | (GTA << 11));
+        ppc_patch_here(c, notLine);
+        ppc_patch_here(c, few);
+    }
+#endif
+    ppc_stw(c, 4, 0, GTA);
+    ppc_stfs(c, F5, 4, GTA);
+    ppc_stfs(c, F6, 8, GTA);
+    ppc_stfs(c, F7, 12, GTA);
+    ppc_stfs(c, F0, 16, GTA);
+    ppc_stfs(c, F1, 20, GTA);
+    ppc_stfs(c, F2, 24, GTA);
+    ppc_stfs(c, F3, 28, GTA);
+    ppc_addi(c, GTA, GTA, 32);
+    ppc_addi(c, GLEFT, GLEFT, -1);
+    ppc_addi(c, GN, GN, 1);
+    ppc_lfs(c, F4, 0, 6);
+    ppc_lfs(c, F5, 4, 6);
+    ppc_addi(c, G1, G14, 16);
+    ppc_addi(c, G3, G3, -1);
+    {
+        u32 notEnd = ppc_bc_fwd(c, 4, 6, PPC_EQ);
+        ppc_lwz(c, G3, -4, 8);
+        ppc_patch_here(c, notEnd);
+    }
+    ppc_mr(c, G4, 12);
+    ppc_addi(c, G5, G5, 32);
+    ppc_mr(c, G7, 4);
+    ppc_addi(c, G6, G6, 32);
+    ppc_addi(c, G14, 11, 8);
+    ppc_add(c, GRAN, GRAN, 0);
+    ppc_stw(c, G0, K(r0), ST);
+    ppc_stw(c, G1, K(r1), ST);
+    ppc_stw(c, G3, K(r3), ST);
+    ppc_stw(c, G4, K(r4), ST);
+    ppc_stw(c, G5, K(r5), ST);
+    ppc_stw(c, G6, K(r6), ST);
+    ppc_stw(c, G7, K(r7), ST);
+    ppc_stw(c, G14, K(r14), ST);
+    ppc_stw(c, GFP, K(fpul), ST);
+    ppc_stw(c, GRAN, K(ran), ST);
+    ppc_li(c, 4, 0);
+    ppc_stw(c, 4, K(t), ST);
+    ppc_stfs(c, F0, K(f[0]), ST);
+    ppc_stfs(c, F1, K(f[1]), ST);
+    ppc_stfs(c, F2, K(f[2]), ST);
+    ppc_stfs(c, F3, K(f[3]), ST);
+    ppc_stfs(c, F4, K(f[4]), ST);
+    ppc_stfs(c, F5, K(f[5]), ST);
+    ppc_stfs(c, F6, K(f[6]), ST);
+    ppc_stfs(c, F7, K(f[7]), ST);
+    ppc_stfs(c, F11, K(f[8]), ST);
+    ppc_stw(c, GN, K(done), ST);
+    ppc_b_to(c, c->buf + top);
+    for (k = 0; k < nExit; k++) ppc_patch_here(c, exitA[k]);
+    for (k = 0; k < nAbort; k++) ppc_patch_here(c, abortA[k]);
+    ppc_stw(c, GN, K(done), ST);
+    for (r = 14; r < 32; r++) ppc_ld(c, r, SAVE_SLOT(r), 1);
+    for (r = 14; r < 32; r++) ppc_lfd(c, r, FSAVE_SLOT(r), 1);
+    ppc_addi(c, 1, 1, FRAME);
+    ppc_blr(c);
+#undef K
     return c->overflow ? -1 : 0;
 }
 
@@ -677,7 +1567,10 @@ static void exit_to_reg(Gen *g, u32 r)
         }
         else
             ppc_li32(c, 7, g->fp | g->info->linkMmu);
-        ppc_b_to(c, s_exitLookup[g->info->mmu ? 1 + g->info->md : 0]);
+        if (g->rtsExit && g_sh4_jit_ras && !g->info->mmu && s_rtsLookup)
+            ppc_b_to(c, s_rtsLookup);
+        else
+            ppc_b_to(c, s_exitLookup[g->info->mmu ? 1 + g->info->md : 0]);
         return;
     }
     emit_epilogue(g);
@@ -945,6 +1838,43 @@ static void emit_cold_stub(Gen *g, const ColdStub *s)
     {
         u32 k, ok;
         for (k = 0; k + 1 < s->atCount; k++) ppc_patch_here(c, s->atMore[k]);
+        if ((s->kind == COLD_MMU_STORE && s->size == 4) || s->kind == COLD_MMU_FSTORE || s->kind == COLD_MMU_FSTORE2)
+        {
+            u32 notSq;
+            ppc_rlwinm(c, 6, 3, 6, 26, 31);
+            if (g->info->md)
+                ppc_cmplwi(c, 0, 6, 0x38);
+            else
+            {
+                ppc_lwz(c, 5, OFF_SQKEY, R_CTX);
+                ppc_cmplw(c, 0, 6, 5);
+            }
+            notSq = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+            ppc_rlwinm(c, 6, 3, 0, 26, 29);
+            ppc_load_ptr(c, 5, OFF_SQPTR, R_CTX);
+            if (s->kind == COLD_MMU_STORE) ppc_stwx(c, s->reg, 5, 6);
+            else
+            {
+                ppc_stfsx(c, s->reg, 5, 6);
+                if (s->kind == COLD_MMU_FSTORE2)
+                {
+                    ppc_addi(c, 6, 6, 4);
+                    ppc_stfsx(c, s->reg + 1, 5, 6);
+                }
+            }
+            ppc_b_to(c, c->buf + s->back);
+            ppc_patch_here(c, notSq);
+        }
+        if (g->info->md && (s->kind == COLD_MMU_STORE || s->kind == COLD_MMU_FSTORE || s->kind == COLD_MMU_FSTORE2))
+        {
+            u32 notArray;
+            ppc_rlwinm(c, 6, 3, 8, 24, 31);
+            ppc_andi_(c, 6, 6, 0xFA);
+            ppc_cmplwi(c, 0, 6, 0xF0);
+            notArray = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+            ppc_b_to(c, c->buf + s->back);
+            ppc_patch_here(c, notArray);
+        }
         if (s->lut2 && g_mmu_lut[2])
         {
             u32 miss, code, alignEnd = s->size == 4 ? 29 : s->size == 2 ? 30 : 31;
@@ -1661,6 +2591,14 @@ static int slot_keeps_t(u16 op);
 #define T_CR 2
 #define T_PEND_LOOK 8
 
+static int join_lands(Gen *g, u32 addr)
+{
+    u32 k, index = (addr - g->start) / 2;
+    for (k = 0; k < g->edgeCount; k++)
+        if (g->edge[k].index == index) return 1;
+    return 0;
+}
+
 static int t_pend_ok(Gen *g)
 {
     u32 k;
@@ -1669,7 +2607,7 @@ static int t_pend_ok(Gen *g)
     {
         u32 addr = g->pc + 2 * k;
         u16 op, top;
-        if (addr >= g->endPc) return 0;
+        if (addr >= g->endPc || join_lands(g, addr)) return 0;
         op = code_at(g, addr);
         top = op >> 8;
         if (top == 0x89 || top == 0x8B) return 1;
@@ -1729,12 +2667,12 @@ static int fcmp_rotcl_ahead(Gen *g)
 {
     u32 end = g->endPc, a = g->pc + 2;
     u16 op;
-    if (g->inSlot || g->skip.active || g->tPend || a >= end) return 0;
+    if (g->inSlot || g->skip.active || g->tPend || a >= end || join_lands(g, a)) return 0;
     op = code_at(g, a);
     if ((op & 0xF000) == 0x7000)
     {
         a += 2;
-        if (a >= end) return 0;
+        if (a >= end || join_lands(g, a)) return 0;
         op = code_at(g, a);
     }
     return (op & 0xF0FF) == 0x4024;
@@ -1907,10 +2845,19 @@ static void dn_flush(Gen *g, u32 f)
 {
     PpcCode *c = g->c;
     if (!(g->fp & FPSCR_DN) || g_sh4_jit_fast_fpu) return;
-    ppc_fabs(c, 2, f);
-    ppc_fsubs(c, 2, 2, 30);
+    ppc_fmsub(c, 2, f, f, 30);
     ppc_fmuls(c, 3, f, 31);
     ppc_fsel(c, f, 2, f, 3);
+}
+
+static void dn_flush4(Gen *g, const u32 *f, const u32 *ta, const u32 *tb)
+{
+    PpcCode *c = g->c;
+    u32 i;
+    if (!(g->fp & FPSCR_DN) || g_sh4_jit_fast_fpu) return;
+    for (i = 0; i < 4; i++) ppc_fmsub(c, ta[i], f[i], f[i], 30);
+    for (i = 0; i < 4; i++) ppc_fmuls(c, tb[i], f[i], 31);
+    for (i = 0; i < 4; i++) ppc_fsel(c, f[i], ta[i], f[i], tb[i]);
 }
 
 static void pair_flush(Gen *g, u32 reg)
@@ -2170,7 +3117,10 @@ static void emit_ftrv(Gen *g, u16 op)
     }
     for (i = 0; i < 4; i++) v[i] = fdef(g, n + i);
     for (i = 0; i < 4; i++) ppc_frsp(c, v[i], 4 + i);
-    for (i = 0; i < 4; i++) dn_flush(g, v[i]);
+    {
+        static const u32 ta[4] = { 4, 5, 6, 7 }, tb[4] = { 8, 9, 10, 11 };
+        dn_flush4(g, v, ta, tb);
+    }
 }
 
 static void fpscr_flip(Gen *g, u32 bits)
@@ -2288,6 +3238,12 @@ static int emit_fpu(Gen *g, u16 op)
     }
     case 0x4: case 0x5:
         if (fcmp_rotcl_ahead(g))
+        {
+            ppc_fcmpu(c, T_CR, fget(g, n), fget(g, m));
+            t_pend(g, (op & 15) == 4 ? PPC_EQ : PPC_GT, 1);
+            return 1;
+        }
+        if (t_pend_ok(g))
         {
             ppc_fcmpu(c, T_CR, fget(g, n), fget(g, m));
             t_pend(g, (op & 15) == 4 ? PPC_EQ : PPC_GT, 1);
@@ -2699,7 +3655,7 @@ static int emit_native(Gen *g, u16 op)
             emit_store(g, get(g, m), size);
             return 1;
         }
-        if (is_op(op, 0xF00C, 0x000C))
+        if (is_op(op, 0xF00C, 0x000C) && (op & 3) != 3)
         {
             int size = 1 << (op & 3);
             ppc_add(c, 3, get(g, m), get(g, 0));
@@ -3313,6 +4269,225 @@ static void skip_join(Gen *g)
     g->skip.active = 0;
 }
 
+static void edge_save(Gen *g, JoinEdge *e)
+{
+    u32 n;
+    memcpy(e->reg, g->reg, sizeof(e->reg));
+    memcpy(e->fr, g->fr, sizeof(e->fr));
+    e->t = g->t;
+    e->known = g->known;
+    for (n = 0; n < 16; n++) e->knownVal[n] = g->knownVal[n];
+    e->fpulFr = g->fpulFr;
+    e->marked = g->marked;
+    e->fdOk = g->fdOk;
+    e->wrote = g->wrote;
+    e->fp = g->fp;
+    e->sqRegs = g->sqRegs;
+    e->ocRegs = g->ocRegs;
+}
+
+static void edge_load(Gen *g, const JoinEdge *e)
+{
+    u32 n;
+    memcpy(g->reg, e->reg, sizeof(g->reg));
+    memcpy(g->fr, e->fr, sizeof(g->fr));
+    g->t = e->t;
+    g->known = e->known;
+    for (n = 0; n < 16; n++) g->knownVal[n] = e->knownVal[n];
+    g->fpulFr = e->fpulFr;
+    g->marked = e->marked;
+    g->fdOk = e->fdOk;
+    g->wrote = e->wrote;
+    g->fp = e->fp;
+    g->sqRegs = e->sqRegs;
+    g->ocRegs = e->ocRegs;
+}
+
+static u32 join_target(Gen *g, u16 op, u32 i)
+{
+    u32 t = i + 2 + (op & 0xFF);
+    if (!g->info->tier2 || !g_sh4_jit_joins || g->info->mmu || t >= g->n || g->isSlot[t] || g->edgeCount >= MAX_EDGES)
+        return 0;
+    return t;
+}
+
+static JoinEdge *edge_new(Gen *g, u32 index, s32 exitCycles)
+{
+    JoinEdge *e = &g->edge[g->edgeCount++];
+    edge_save(g, e);
+    e->index = index;
+    e->exitCycles = exitCycles;
+    return e;
+}
+
+static void emit_join_branch(Gen *g, u16 op, u32 index, s32 rest)
+{
+    PpcCode *c = g->c;
+    u32 top = op >> 8, slot = g->pc + 2;
+    s32 back = (s32)(op & 0xFF);
+    int w = top == 0x89 || top == 0x8D;
+    int pend = g->tPend && (top == 0x89 || top == 0x8B || slot_keeps_t(code_at(g, slot)));
+    JoinEdge *e;
+    if (pend)
+    {
+        if (top == 0x8D || top == 0x8F) emit_slot(g, slot);
+        t_pend_li(g, w);
+    }
+    else if (top == 0x89 || top == 0x8B)
+        ppc_cmpwi(c, 0, getT(g), 0);
+    else if (slot_keeps_t(code_at(g, slot)))
+    {
+        emit_slot(g, slot);
+        ppc_cmpwi(c, 0, getT(g), 0);
+    }
+    else
+    {
+        ppc_stw(c, getT(g), OFF_TEMP(0), R_CTX);
+        emit_slot(g, slot);
+        ppc_lwz(c, 3, OFF_TEMP(0), R_CTX);
+        ppc_cmpwi(c, 0, 3, 0);
+    }
+    if (back) cycles_add(g, back);
+    e = edge_new(g, index, ((top == 0x89 || top == 0x8B) ? rest - 1 : rest) - back);
+    if (pend)
+    {
+        e->at = t_pend_bc(g, w);
+        g->tPend = 0;
+        t_pend_li(g, !w);
+    }
+    else
+        e->at = ppc_bc_fwd(c, w ? 4 : 12, 0, PPC_EQ);
+    if (back) cycles_add(g, -back);
+}
+
+static void emit_join_bra(Gen *g, u16 op, u32 i, s32 rest)
+{
+    PpcCode *c = g->c;
+    u32 index = i + 2 + (op & 0xFFF), target = g->pc + 4 + (u32)disp12(op);
+    emit_slot(g, g->pc + 2);
+    if (index < g->n && !g->isSlot[index] && g->edgeCount < MAX_EDGES)
+    {
+        s32 back = (s32)(op & 0xFFF);
+        JoinEdge *e;
+        if (back) cycles_add(g, back);
+        e = edge_new(g, index, rest - back);
+        e->at = ppc_b_fwd(c);
+    }
+    else
+    {
+        cycles_add(g, rest);
+        exit_to(g, target);
+    }
+    g->unreach = 1;
+}
+
+static int edge_fix(u8 j, u8 e)
+{
+    if (j != RS_NONE && e == RS_NONE) return 1;
+    if (j == RS_NONE && e == RS_DIRTY) return 2;
+    return 0;
+}
+
+static void join_at(Gen *g, u32 index)
+{
+    PpcCode *c = g->c;
+    JoinEdge *in[MAX_EDGES], saved;
+    u32 k, m = 0, n, nOut = 0, out[MAX_EDGES], ftJump = ~0u, fp, known;
+    u8 creg[16], cfr[16], ct;
+    int live = !g->unreach, any = 0, need[MAX_EDGES];
+    for (k = 0; k < g->edgeCount; k++)
+        if (g->edge[k].index == index) in[m++] = &g->edge[k];
+    if (!m) return;
+    if (!live) edge_load(g, in[0]);
+    else if (g->tPend) t_materialize(g);
+    fp = g->fp;
+    memcpy(creg, g->reg, sizeof(creg));
+    memcpy(cfr, g->fr, sizeof(cfr));
+    ct = g->t;
+    for (k = 0; k < m; k++)
+    {
+        const JoinEdge *e = in[k];
+        if (e->fp != fp) continue;
+        for (n = 0; n < 16; n++)
+        {
+            if (creg[n] != RS_NONE && e->reg[n] == RS_DIRTY) creg[n] = RS_DIRTY;
+            if (cfr[n] != RS_NONE && e->fr[n] == RS_DIRTY) cfr[n] = RS_DIRTY;
+        }
+        if (ct != RS_NONE && e->t == RS_DIRTY) ct = RS_DIRTY;
+    }
+    for (k = 0; k < m; k++)
+    {
+        const JoinEdge *e = in[k];
+        need[k] = e->fp != fp || edge_fix(ct, e->t) != 0;
+        for (n = 0; n < 16 && !need[k]; n++)
+            need[k] = edge_fix(creg[n], e->reg[n]) || edge_fix(cfr[n], e->fr[n]);
+        any |= need[k];
+    }
+    if (live && any) ftJump = ppc_b_fwd(c);
+    for (k = 0; k < m; k++)
+    {
+        const JoinEdge *e = in[k];
+        if (!need[k]) continue;
+        ppc_patch_here(c, e->at);
+        if (e->fp != fp)
+        {
+            edge_save(g, &saved);
+            edge_load(g, e);
+            cycles_add(g, e->exitCycles);
+            exit_to(g, g->start + index * 2);
+            edge_load(g, &saved);
+            continue;
+        }
+        for (n = 0; n < 16; n++)
+        {
+            int f = edge_fix(creg[n], e->reg[n]);
+            if (f == 1) ppc_lwz(c, H(n), OFF_R(n), R_CTX);
+            else if (f == 2) ppc_stw(c, H(n), OFF_R(n), R_CTX);
+            f = edge_fix(cfr[n], e->fr[n]);
+            if (f == 1) ppc_lfs(c, FH(n), OFF_FR(n), R_CTX);
+            else if (f == 2) ppc_stfs(c, FH(n), OFF_FR(n), R_CTX);
+        }
+        {
+            int f = edge_fix(ct, e->t);
+            if (f == 1) ppc_lwz(c, R_T, OFF_T, R_CTX);
+            else if (f == 2) ppc_stw(c, R_T, OFF_T, R_CTX);
+        }
+        out[nOut++] = ppc_b_fwd(c);
+    }
+    if (ftJump != ~0u) ppc_patch_here(c, ftJump);
+    for (k = 0; k < nOut; k++) ppc_patch_here(c, out[k]);
+    known = g->known;
+    for (k = 0; k < m; k++)
+    {
+        const JoinEdge *e = in[k];
+        if (!need[k]) ppc_patch_here(c, e->at);
+        if (e->fp != fp) continue;
+        known &= e->known;
+        for (n = 0; n < 16; n++)
+            if ((known >> n & 1) && e->knownVal[n] != g->knownVal[n]) known &= ~(1u << n);
+        if (e->fpulFr != g->fpulFr) g->fpulFr = -1;
+        g->marked = g->marked && e->marked;
+        g->fdOk = g->fdOk && e->fdOk;
+        g->wrote = g->wrote || e->wrote;
+        g->sqRegs &= e->sqRegs;
+        g->ocRegs &= e->ocRegs;
+    }
+    memcpy(g->reg, creg, sizeof(creg));
+    memcpy(g->fr, cfr, sizeof(cfr));
+    g->t = ct;
+    g->known = known;
+    g->prev = g->prev2 = 0;
+    g->srInR5 = 0;
+    g->sqHint = 0;
+    g->ocHint = 0;
+    g->fpscrValid = 0;
+    fwd_clear(g);
+    g->unreach = 0;
+    for (k = n = 0; k < g->edgeCount; k++)
+        if (g->edge[k].index != index) g->edge[n++] = g->edge[k];
+    g->edgeCount = n;
+}
+
 static void emit_side_exit(Gen *g, u16 op, s32 rest)
 {
     PpcCode *c = g->c;
@@ -3452,6 +4627,58 @@ static void count_call(Gen *g, u32 target, int known, int reg)
     else if (n && n <= 32) count_bump(g, 3);
 }
 
+static void put_ptr_fixed(PpcCode *c, u32 rt, u64 v)
+{
+#if defined(SH4_JIT_ABI_XBOX)
+    ppc_lis(c, rt, (s32)(s16)(u16)((u32)v >> 16));
+    ppc_ori(c, rt, rt, (u32)v & 0xFFFF);
+#else
+    ppc_lis(c, rt, (s32)(s16)(u16)(v >> 48));
+    ppc_ori(c, rt, rt, (u32)(v >> 32) & 0xFFFF);
+    ppc_sldi(c, rt, rt, 32);
+    ppc_oris(c, rt, rt, (u32)(v >> 16) & 0xFFFF);
+    ppc_ori(c, rt, rt, (u32)v & 0xFFFF);
+#endif
+}
+
+static u32 ras_push(Gen *g, u32 ret)
+{
+    PpcCode *c = g->c;
+    u32 at;
+    if (!g_sh4_jit_ras || !g_sh4_jit_direct_indirect || !s_rtsLookup || !g->info->link || g->info->mmu ||
+        g->info->dry || g->info->fpAny || g->fp == FP_UNKNOWN)
+        return ~0u;
+    at = c->pos;
+    put_ptr_fixed(c, 4, 0);
+    ppc_lwz(c, 5, OFF_RASTOP, R_CTX);
+    ppc_add(c, 6, R_CTX, 5);
+    ppc_li32(c, 0, ret | 1);
+    ppc_stw(c, 0, OFF_RAS(0), 6);
+    ppc_li32(c, 0, g->fp | g->info->linkMmu);
+    ppc_stw(c, 0, OFF_RAS(1), 6);
+    ppc_store_ptr(c, 4, OFF_RAS(2), 6);
+    ppc_addi(c, 5, 5, 16);
+    ppc_andi_(c, 5, 5, 255);
+    ppc_stw(c, 5, OFF_RASTOP, R_CTX);
+    return at;
+}
+
+static void ras_stub(Gen *g, u32 at, u32 ret, u32 mode)
+{
+    PpcCode *c = g->c, t;
+    u32 *site;
+    if (at == ~0u || c->overflow) return;
+    t = *c;
+    t.pos = at;
+    put_ptr_fixed(&t, 4, ppc_addr_of(c->buf + c->pos));
+    site = c->buf + c->pos;
+    ppc_put(c, ppc_b_word(site, site + 1));
+    if (!c->overflow) sh4_jit_add_link(site, site + 1, ret, ret, mode, 0);
+    ppc_li32(c, 3, ret);
+    ppc_li32(c, 7, mode);
+    ppc_b_to(c, s_exitLookup[0]);
+}
+
 static int emit_branch(Gen *g, u16 op)
 {
     PpcCode *c = g->c;
@@ -3507,6 +4734,7 @@ static int emit_branch(Gen *g, u16 op)
     }
     if ((op >> 12) == 0xA || (op >> 12) == 0xB)
     {
+        u32 ras = ~0u, mode;
         if ((op >> 12) == 0xB)
         {
             count_call(g, pc + 4 + disp12(op), 1, -1);
@@ -3514,7 +4742,10 @@ static int emit_branch(Gen *g, u16 op)
             ppc_stw(c, 3, OFF_PR, R_CTX);
         }
         emit_slot(g, slot);
+        mode = g->fp | g->info->linkMmu;
+        if ((op >> 12) == 0xB) ras = ras_push(g, after);
         exit_or_loop(g, pc + 4 + disp12(op));
+        ras_stub(g, ras, after, mode);
         return 1;
     }
     if ((op & 0xF0FF) == 0x0023 || (op & 0xF0FF) == 0x0003 ||
@@ -3527,13 +4758,17 @@ static int emit_branch(Gen *g, u16 op)
         if (op != 0x000B && (g->known >> N & 1))
         {
             u32 target = g->knownVal[N] + ((op & 0xF000) == 0x4000 ? 0 : after);
+            u32 ras = ~0u, mode;
             if ((op & 0xF0FF) == 0x0003 || (op & 0xF0FF) == 0x400B)
             {
                 ppc_li32(c, 3, after);
                 ppc_stw(c, 3, OFF_PR, R_CTX);
             }
             emit_slot(g, slot);
+            mode = g->fp | g->info->linkMmu;
+            if ((op & 0xF0FF) == 0x0003 || (op & 0xF0FF) == 0x400B) ras = ras_push(g, after);
             exit_to(g, target);
+            ras_stub(g, ras, after, mode);
             return 1;
         }
         int late = op == 0x000B ? !is_op(slotOp, 0xF0FF, 0x402A) && !is_op(slotOp, 0xF0FF, 0x4026)
@@ -3555,19 +4790,28 @@ static int emit_branch(Gen *g, u16 op)
             ppc_stw(c, 3, OFF_PR, R_CTX);
         }
         emit_slot(g, slot);
-        if (!late) ppc_lwz(c, 3, OFF_TEMP(1), R_CTX);
-        else if (op == 0x000B) ppc_lwz(c, 3, OFF_PR, R_CTX);
-        else if ((op & 0xF000) == 0x4000)
         {
-            exit_to_reg(g, get(g, N));
-            return 1;
+            u32 ras = ~0u, mode = g->fp | g->info->linkMmu, isCall = (op & 0xF0FF) == 0x0003 || (op & 0xF0FF) == 0x400B;
+            if (!late) ppc_lwz(c, 3, OFF_TEMP(1), R_CTX);
+            else if (op == 0x000B) ppc_lwz(c, 3, OFF_PR, R_CTX);
+            else if ((op & 0xF000) == 0x4000)
+            {
+                if (isCall) ras = ras_push(g, after);
+                exit_to_reg(g, get(g, N));
+                ras_stub(g, ras, after, mode);
+                return 1;
+            }
+            else
+            {
+                ppc_li32(c, 3, after);
+                ppc_add(c, 3, 3, get(g, N));
+            }
+            if (isCall) ras = ras_push(g, after);
+            g->rtsExit = op == 0x000B;
+            exit_to_reg(g, 3);
+            g->rtsExit = 0;
+            ras_stub(g, ras, after, mode);
         }
-        else
-        {
-            ppc_li32(c, 3, after);
-            ppc_add(c, 3, 3, get(g, N));
-        }
-        exit_to_reg(g, 3);
         return 1;
     }
     return 0;
@@ -3586,7 +4830,18 @@ u32 sh4_jit_gen_block(PpcCode *c, u32 pc, const u32 *ops, u32 n, int endsWithBra
     Gen g;
     u32 i;
     s32 cycles = (s32)n;
+    u8 isSlot[SH4_JIT_MAX_INSNS2 + 2];
     memset(&g, 0, sizeof(g));
+    memset(isSlot, 0, sizeof(isSlot));
+    for (i = 0; i < n && n <= SH4_JIT_MAX_INSNS2; i++)
+    {
+        u16 op = (u16)ops[i];
+        int side = i + 1 < n || !endsWithBranch ? sh4_jit_side_exit(op) : 0;
+        if (side == 2 || ((op >> 12) == 0xA && i + 1 < n && info->tier2))
+            isSlot[++i] = 1;
+    }
+    g.isSlot = isSlot;
+    g.n = n;
     g.endPc = pc + n * 2;
     {
         u32 sp = g_sh4.r[15] & (RAM_SIZE - 1), at = pc & (RAM_SIZE - 1);
@@ -3656,10 +4911,26 @@ u32 sh4_jit_gen_block(PpcCode *c, u32 pc, const u32 *ops, u32 n, int endsWithBra
         int side = i + 1 < n || !endsWithBranch ? sh4_jit_side_exit(op) : 0;
         u32 skipTo;
         if (g.skip.active && i == g.skip.index) skip_join(&g);
+        if (g.edgeCount) join_at(&g, i);
+        if (g.unreach) continue;
         g.pc = pc + i * 2;
         probe_op(&g, op);
         next_op(&g, op);
         mark_write(&g, op);
+        if (side && (skipTo = join_target(&g, op, i)) != 0)
+        {
+            emit_join_branch(&g, op, skipTo, cycles - (s32)(i + side));
+            op_done(&g, op);
+            i += side - 1;
+            continue;
+        }
+        if ((op >> 12) == 0xA && i + 1 < n && info->tier2)
+        {
+            emit_join_bra(&g, op, i, cycles - (s32)(i + 2));
+            op_done(&g, op);
+            i++;
+            continue;
+        }
         if (side && !g.skip.active && (skipTo = sh4_jit_skip_target(ops, i, n)) != 0)
         {
             emit_skip(&g, op, skipTo);
@@ -3705,7 +4976,7 @@ u32 sh4_jit_gen_block(PpcCode *c, u32 pc, const u32 *ops, u32 n, int endsWithBra
         if (g.stackFar && stack_store(op)) g.wrote = wroteBefore;
         op_done(&g, op);
     }
-    exit_to(&g, pc + n * 2);
+    if (!g.unreach) exit_to(&g, pc + n * 2);
     emit_cold(&g);
     return 1;
 }

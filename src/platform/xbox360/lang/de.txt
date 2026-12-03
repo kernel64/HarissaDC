@@ -247,6 +247,7 @@ INPUT_ADDED = %s: auch %s
 CLICK = Klick
 N_INPUTS = %d Eingaben
 RUMBLE = Vibration
+KB_LAYOUT = Tastaturlayout
 DPAD_FIXED = Steuerkreuz des Xbox-Controllers
 HEAD_MORE = OPTIONEN
 DPAD_UP = Kreuz oben

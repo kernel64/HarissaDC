@@ -247,6 +247,7 @@ INPUT_ADDED = %s: mais %s
 CLICK = Clique
 N_INPUTS = %d entradas
 RUMBLE = Vibração
+KB_LAYOUT = Layout do teclado
 DPAD_FIXED = Direcional do controle Xbox
 HEAD_MORE = OPÇÕES
 DPAD_UP = Direcional cima

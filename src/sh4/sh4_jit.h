@@ -51,12 +51,14 @@ enum { SH4_PHASE_CODE, SH4_PHASE_DISPATCH, SH4_PHASE_COMPILE, SH4_PHASE_MMU_SLOW
 extern volatile int g_sh4_jit_phase;
 extern u32 *g_sh4_jit_mmu_op_counts;
 extern int g_sh4_jit_direct_indirect;
+extern int g_sh4_jit_ras;
 extern int g_sh4_jit_side_exits;
 extern int g_sh4_jit_tier2;
 extern int g_sh4_jit_tier2_log;
 extern int g_sh4_jit_fast_fpu;
 extern int g_sh4_jit_split;
 extern int g_sh4_jit_skips;
+extern int g_sh4_jit_joins;
 extern int g_sh4_jit_fastmem;
 extern int g_sh4_jit_idle_skip;
 extern int g_sh4_jit_countdown_skip;

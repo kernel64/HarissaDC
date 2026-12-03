@@ -22,6 +22,7 @@
 #include "../core/log.h"
 #include "../core/sched.h"
 #include "../mem/mem.h"
+#include "../hw/pvr.h"
 
 #define MAX_BLOCKS (1u << 18)
 #define MAX_LINKS (1u << 18)
@@ -192,9 +193,12 @@ void (*g_sh4_jit_dispatch_hook)(u32 pc);
 
 typedef void (*EnterFn)(u32 *code);
 static EnterFn s_enter;
+typedef void (*NfKernelFn)(NfK *k);
+static NfKernelFn s_nfKernel, s_nfKernelRam;
+int g_sh4_jit_native_kernel = 1;
 #if defined(SH4_JIT_ABI_ELFV1)
 struct FnDesc { u64 entry, toc, env; };
-static FnDesc s_enterDesc;
+static FnDesc s_enterDesc, s_nfKernelDesc, s_nfKernelRamDesc;
 #endif
 
 static u32 find_block_at(u32 off, u32 pc, u32 mode)
@@ -426,6 +430,11 @@ static void unlink_page(u32 page)
 
 EMU_CACHE_ALIGNED u32 g_sh4_jit_jcache[SH4_JIT_JCACHE * 8];
 
+static void ras_clear(void)
+{
+    memset(g_sh4.jitRas, 0, sizeof(g_sh4.jitRas));
+}
+
 static void jcache_clear_off(u32 off)
 {
     u32 *e = &g_sh4_jit_jcache[((off >> 1) & (SH4_JIT_JCACHE - 1)) * 8];
@@ -441,6 +450,7 @@ static void jcache_clear_page(u32 page)
 static void jcache_clear(void)
 {
     memset(g_sh4_jit_jcache, 0xFF, sizeof(g_sh4_jit_jcache));
+    ras_clear();
 }
 
 static void kill_block(u32 idx)
@@ -449,6 +459,7 @@ static void kill_block(u32 idx)
     {
         JitBlock *b = &s_blocks[idx - 1];
         u32 k;
+        ras_clear();
         for (k = b->firstLink; k < b->endLink; k++) s_links[k].target = DEAD_TARGET;
         b->endLink = b->firstLink;
         idx = b->nextVersion;
@@ -923,6 +934,9 @@ static void countdown_skip(const JitBlock *b)
     g_sh4.r[(int)b->cdReg] = count - n;
 }
 
+struct NativeLoop;
+static const NativeLoop *native_at(u32 off, int mmu);
+
 static u32 scan_block(u32 off, u32 *ops, u32 *endsWithBranch, u32 max)
 {
     u32 n;
@@ -931,6 +945,7 @@ static u32 scan_block(u32 off, u32 *ops, u32 *endsWithBranch, u32 max)
     {
         u16 op = buf_r16(g_ram, (off + n * 2) & (RAM_SIZE - 1));
         int side = sh4_jit_side_exit(op);
+        if (n && native_at((off + n * 2) & (RAM_SIZE - 1), 0)) return n;
         ops[n] = op;
         if (side && n + side < max - 1)
         {
@@ -955,8 +970,79 @@ static u32 scan_block(u32 off, u32 *ops, u32 *endsWithBranch, u32 max)
     return n;
 }
 
+static u32 scan_region(u32 off, u32 *ops, u32 *endsWithBranch, u32 max)
+{
+    u8 target[SH4_JIT_MAX_INSNS2 + 1];
+    u32 n, lastBra = 0;
+    int reach = 1;
+    if (!g_sh4_jit_joins) return scan_block(off, ops, endsWithBranch, max);
+    memset(target, 0, sizeof(target));
+    *endsWithBranch = 0;
+    for (n = 0; n < max; n++)
+    {
+        u16 op = buf_r16(g_ram, (off + n * 2) & (RAM_SIZE - 1));
+        int side;
+        if (n && native_at((off + n * 2) & (RAM_SIZE - 1), 0))
+        {
+            if (!reach)
+            {
+                *endsWithBranch = 1;
+                return lastBra + 1;
+            }
+            return n;
+        }
+        if (target[n]) reach = 1;
+        if (!reach)
+        {
+            ops[n] = 0x0009;
+            continue;
+        }
+        side = sh4_jit_side_exit(op);
+        ops[n] = op;
+        if (side && n + side < max - 1)
+        {
+            u32 t = n + 2 + (op & 0xFF);
+            if (t < max) target[t] = 1;
+            if (side == 2)
+            {
+                u16 slot = buf_r16(g_ram, (off + n * 2 + 2) & (RAM_SIZE - 1));
+                if (sh4_op_ends_block(slot))
+                {
+                    *endsWithBranch = 1;
+                    return n + 1;
+                }
+                ops[++n] = slot;
+            }
+            continue;
+        }
+        if ((op >> 12) == 0xA && !(op & 0x800) && n + 2 + (op & 0xFFFu) < max)
+        {
+            u16 slot = buf_r16(g_ram, (off + n * 2 + 2) & (RAM_SIZE - 1));
+            if (!sh4_op_ends_block(slot))
+            {
+                target[n + 2 + (op & 0xFFF)] = 1;
+                lastBra = n;
+                ops[++n] = slot;
+                reach = 0;
+                continue;
+            }
+        }
+        if (sh4_op_ends_block(op))
+        {
+            *endsWithBranch = 1;
+            return n + 1;
+        }
+    }
+    if (!reach)
+    {
+        *endsWithBranch = 1;
+        return lastBra + 1;
+    }
+    return n;
+}
+
 struct NativeLoop;
-static const NativeLoop *native_at(u32 off);
+static const NativeLoop *native_at(u32 off, int mmu);
 
 static u32 scan_block_mmu(u32 off, u32 pc, u32 *ops, u32 *endsWithBranch, u32 max)
 {
@@ -973,7 +1059,7 @@ static u32 scan_block_mmu(u32 off, u32 pc, u32 *ops, u32 *endsWithBranch, u32 ma
         for (i = 0; i < n; i++)
         {
             u16 op = (u16)ops[i];
-            if (i && native_at((off + i * 2) & (RAM_SIZE - 1)))
+            if (i && native_at((off + i * 2) & (RAM_SIZE - 1), 1))
             {
                 n = i;
                 *endsWithBranch = 0;
@@ -1018,6 +1104,13 @@ static const u16 s_wceDdrawFlip[32] = {
     0x1F28, 0xA002,
 };
 
+static const u16 s_wceDdrawFlipStatus[32] = {
+    0x2F86, 0x2F96, 0x2FA6, 0x4F22, 0x6843, 0x6A53, 0x7FDC, 0xD026, 0xD924, 0x400B,
+    0x6492, 0x5581, 0x903E, 0x6152, 0x5612, 0x5461, 0x034E, 0x6331, 0x603D, 0xC810,
+    0x8906, 0xC301, 0xD01F, 0x400B, 0x6492, 0xD01B, 0xA02A, 0x0009, 0x5158, 0x922E,
+    0x2128, 0x8905,
+};
+
 static const u16 s_wceFrameCounter[32] = {
     0x2F86, 0x4F22, 0x6853, 0x7FF0, 0x2888, 0x8927, 0xD435, 0x6442, 0x2448, 0x8923,
     0xD334, 0x6442, 0x6332, 0x3438, 0xD133, 0xE203, 0x6512, 0x75FF, 0x3526, 0x8915,
@@ -1031,6 +1124,7 @@ static const u16 s_wceMsgPoll[4] = { 0x9001, 0x402B, 0x0009, 0xFDE7 };
 static const LibLoop s_libLoops[] = {
     { "Sofdec server loop", 28, 42, s_sofdecServerLoop, 0, NULL },
     { "Windows CE DirectDraw Flip", 0, 32, s_wceDdrawFlip, 1, NULL },
+    { "Windows CE DirectDraw GetFlipStatus", 0, 32, s_wceDdrawFlipStatus, 1, NULL },
     { "Windows CE frame counter", 0, 32, s_wceFrameCounter, 1, NULL },
     { "Windows CE message poll", 0, 4, s_wceMsgPoll, 1, &g_sh4_jit_wce_msg_poll },
 };
@@ -1109,6 +1203,8 @@ struct NativeLoop
     const u16 *code;
     u32 exitRel;
     NativeFn fn;
+    int mmu;
+    int steps;
 };
 
 static void native_interpret(u32 head, u32 size)
@@ -1251,22 +1347,422 @@ static void native_wce_clip(u32 pc)
     g_sh4_jit_native_stats[0]++;
 }
 
-static const NativeLoop s_nativeLoops[] = {
-    { "Windows CE Direct3D clip codes", 30, s_wceD3dClip, 0x3C, native_wce_clip },
+#if defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+static const u16 s_doa2Strips[92] = {
+    0xF6E9, 0x6763, 0xF28D, 0xF270, 0xF79D, 0x7640, 0xF38D, 0x7520, 0xF0E9, 0xF5FD,
+    0xFB8D, 0x4310, 0x6046, 0x8D3D, 0x61E3, 0xF3ED, 0xC801, 0x6E46, 0x8F10, 0xF79D,
+    0xF743, 0x0483, 0xF3B5, 0x3E4C, 0xFF1D, 0xF8ED, 0x0E83, 0x8F1D, 0xF20D, 0xF230,
+    0xF38D, 0xA010, 0xFB3D, 0x0009, 0x74E4, 0xF79D, 0xF743, 0x7418, 0xF3B5, 0xFF1D,
+    0xF8ED, 0x6E43, 0x7EE0, 0x0483, 0x8F0C, 0xF20D, 0xF230, 0xFB3D, 0xF38D, 0x005A,
+    0x3027, 0x4008, 0x8B05, 0xF3FD, 0xF386, 0xA002, 0xF3FD, 0x0009, 0xF38D, 0xF018,
+    0xF672, 0xF62B, 0xF572, 0xF60B, 0x2338, 0xF66B, 0xF64B, 0x8D02, 0x2672, 0xF4E9,
+    0xAFB8, 0x0683, 0x7620, 0x000B, 0xF3FD, 0x0009, 0x6763, 0x4721, 0x4015, 0x8FD1,
+    0xF3ED, 0xC880, 0xF79D, 0x89CD, 0x6346, 0x6046, 0x6E46, 0xC801, 0xF743, 0x8BCA,
+    0xAFBA, 0x0483,
 };
 
-static const NativeLoop *native_at(u32 off)
+#if defined(_MSC_VER)
+#define NF_LOAD(off) (*(const f32 *)(g_ram + (off)))
+#define NF_PUT(p, f) (*(f32 *)(p) = (f))
+#else
+static inline f32 nf_load(u32 off)
+{
+    f32 f;
+    memcpy(&f, g_ram + off, 4);
+    return f;
+}
+#define NF_LOAD(off) nf_load(off)
+#define NF_PUT(p, f) do { f32 nf_ = (f); memcpy((p), &nf_, 4); } while (0)
+#endif
+
+static const f64 s_nfMin2 = (f64)1.17549435e-38f * (f64)1.17549435e-38f;
+static inline f32 nf_dn(f32 f)
+{
+#if defined(_XBOX)
+    return (f32)__fsel((f64)f * f - s_nfMin2, f, f * 0.0f);
+#else
+    return (f64)f * f - s_nfMin2 >= 0.0 ? f : f * 0.0f;
+#endif
+}
+
+static inline u32 nf_to_int_sat(f64 v)
+{
+#if defined(_XBOX)
+    return (u32)(s32)v;
+#endif
+    if (v != v) return 0x80000000u;
+    if (v >= 2147483648.0) return 0x7FFFFFFFu;
+    if (v <= -2147483648.0) return 0x80000000u;
+    return (u32)(s32)v;
+}
+
+void sh4_sq_flush(u32 addr);
+
+#define NF_LOG_MAX 4096
+struct NfSend { u32 addr, w[8]; };
+static NfSend *s_nfLog[2];
+static u32 s_nfLogN[2], s_nfDry;
+static u32 s_nfRedos;
+
+static void nf_log(int k, u32 a)
+{
+    if (s_nfLogN[k] < NF_LOG_MAX)
+    {
+        NfSend *s = &s_nfLog[k][s_nfLogN[k]];
+        s->addr = a;
+        memcpy(s->w, g_sq[(a >> 5) & 1], 32);
+    }
+    s_nfLogN[k]++;
+}
+
+static void nf_sq_hook(u32 a)
+{
+    nf_log(1, a);
+}
+
+static u32 s_nfVtxBad;
+
+static void nf_check_vtx(u32 a, u32 pcw, f32 w1, f32 w2, f32 w3, f32 w4, f32 w5, f32 w6, f32 w7)
+{
+    u32 w[8];
+    w[0] = pcw;
+    memcpy(&w[1], &w1, 4);
+    memcpy(&w[2], &w2, 4);
+    memcpy(&w[3], &w3, 4);
+    memcpy(&w[4], &w4, 4);
+    memcpy(&w[5], &w5, 4);
+    memcpy(&w[6], &w6, 4);
+    memcpy(&w[7], &w7, 4);
+    if (memcmp(w, g_sq[(a >> 5) & 1], 32) && s_nfVtxBad++ < 4)
+        LOG_INFO("[jit] native vertex words differ from the queue's at %08X: %08X %08X / %08X %08X", a, w[0], w[1],
+                 g_sq[(a >> 5) & 1][0], g_sq[(a >> 5) & 1][1]);
+}
+
+#if defined(_XBOX)
+static inline f64 nf_flag(f32 v)
+{
+    f64 q = (f64)v * v;
+    return __fsel(q - s_nfMin2, 0.0, q);
+}
+#else
+static inline f64 nf_flag(f32 v)
+{
+    f64 q = (f64)v * v;
+    return q - s_nfMin2 >= 0.0 ? 0.0 : q;
+}
+#endif
+
+struct NfIter
+{
+    u32 r0, r1, r3, r4, r5, r6, r7, r14, t, fpul;
+    f32 f0, f1, f2, f3, f4, f5, f6, f7, f11;
+    s32 ran;
+};
+static NfIter s_nfIt;
+
+static u32 s_nfKernelBuf[NF_LOG_MAX * 8];
+static u32 nf_ram_room(u32 off, u32 max)
+{
+    u32 n = (RAM_SIZE - off) / 32, end, b;
+    if (n > max) n = max;
+    if (!g_mem_code_pages) return n;
+    end = off + n * 32;
+    for (b = off & ~511u; b < end; b += 512)
+        if (g_mem_code_pages[b >> 12] & (1u << ((b >> 9) & 7))) return b > off ? (b - off) / 32 : 0;
+    return n;
+}
+
+static void nf_kernel_run(int ram, NfK *k, u32 *r0, u32 *r1, u32 *r3, u32 *r4, u32 *r5, u32 *r6, u32 *r7, u32 *r14, u32 *t, u32 *fpul,
+                          f32 *f0, f32 *f1, f32 *f2, f32 *f3, f32 *f4, f32 *f5, f32 *f6, f32 *f7, f32 *f11, s32 *ran, int *first)
+{
+    u32 n = 1u << 16, i, r6Start = *r6, *d;
+    if (g_sh4.breakSlice) return;
+    if (s_nfDry)
+    {
+        n = s_nfLogN[0] < NF_LOG_MAX ? NF_LOG_MAX - s_nfLogN[0] : 0;
+        d = s_nfKernelBuf;
+    }
+    else if (ram)
+    {
+        u32 off = (*r6 + 32) & (RAM_SIZE - 32);
+        n = nf_ram_room(off, 512);
+        d = (u32 *)(void *)(g_ram + off);
+    }
+    else d = pvr_ta_vertices8(&n);
+    if (!d || !n) return;
+    k->r0 = *r0; k->r1 = *r1; k->r3 = *r3; k->r4 = *r4; k->r5 = *r5; k->r6 = *r6; k->r7 = *r7; k->r14 = *r14;
+    k->t = *t; k->fpul = *fpul;
+    k->f[0] = *f0; k->f[1] = *f1; k->f[2] = *f2; k->f[3] = *f3; k->f[4] = *f4; k->f[5] = *f5; k->f[6] = *f6;
+    k->f[7] = *f7; k->f[8] = *f11;
+    k->ran = *ran;
+    k->limit = g_sh4.cycles;
+    k->taLeft = n;
+    k->done = 0;
+    k->ta = d;
+    (ram ? s_nfKernelRam : s_nfKernel)(k);
+    if (!k->done) return;
+    *r0 = k->r0; *r1 = k->r1; *r3 = k->r3; *r4 = k->r4; *r5 = k->r5; *r6 = k->r6; *r7 = k->r7; *r14 = k->r14;
+    *t = k->t; *fpul = k->fpul;
+    *f0 = k->f[0]; *f1 = k->f[1]; *f2 = k->f[2]; *f3 = k->f[3]; *f4 = k->f[4]; *f5 = k->f[5]; *f6 = k->f[6];
+    *f7 = k->f[7]; *f11 = k->f[8];
+    *ran = k->ran;
+    *first = 0;
+    if (!s_nfDry)
+    {
+        if (!ram) pvr_ta_vertices8_done(k->done);
+        return;
+    }
+    for (i = 0; i < k->done && s_nfLogN[0] < NF_LOG_MAX; i++)
+    {
+        NfSend *s = &s_nfLog[0][s_nfLogN[0]++];
+        s->addr = r6Start + 32 * (i + 1);
+        memcpy(s->w, &d[i * 8], 32);
+    }
+}
+
+static void native_doa2_strips(u32 pc)
+{
+    u32 r0 = g_sh4.r[0], r1 = g_sh4.r[1], r2 = g_sh4.r[2], r3 = g_sh4.r[3], r4 = g_sh4.r[4], r5 = g_sh4.r[5];
+    u32 r6 = g_sh4.r[6], r7 = g_sh4.r[7], r8 = g_sh4.r[8], r14 = g_sh4.r[14], t = g_sh4.t, fpul = g_sh4.fpul;
+    u32 fr15bits = g_sh4.fr[15], sz = 1, stop, o, o2;
+    int dn = (g_sh4.fpscr & FPSCR_DN) != 0, first = 1, tk;
+    s32 ran = 0;
+    f32 f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15;
+    f32 qw1;
+    u32 *q = g_sq[0];
+    int taDirect;
+    NfIter *it = &s_nfIt;
+    NfK kk;
+    int useKernel = 0, ramKernel = 0;
+    f32 sc0 = 1.0f, sc1 = 1.0f, sc2 = 1.0f, sc3 = 1.0f, sc4 = 1.0f, sc5 = 1.0f, sc6 = 1.0f, sc7 = 1.0f, sc8 = 1.0f, sc9 = 1.0f;
+    f64 x[16];
+    u32 i;
+    if ((g_sh4.fpscr & (FPSCR_PR | FPSCR_SZ)) != FPSCR_SZ || (g_sh4.sr & SR_FD) || g_mmu_on)
+    {
+        g_sh4_jit_native_stats[1]++;
+        native_interpret(pc, 0xB8);
+        return;
+    }
+    {
+        f32 fr[16];
+        memcpy(fr, g_sh4.fr, sizeof(fr));
+        f0 = fr[0]; f1 = fr[1]; f2 = fr[2]; f3 = fr[3]; f4 = fr[4]; f5 = fr[5]; f6 = fr[6]; f7 = fr[7];
+        f8 = fr[8]; f9 = fr[9]; f10 = fr[10]; f11 = fr[11]; f12 = fr[12]; f13 = fr[13]; f14 = fr[14]; f15 = fr[15];
+        memcpy(fr, g_sh4.xf, sizeof(fr));
+        for (i = 0; i < 16; i++) x[i] = fr[i];
+    }
+    qw1 = 0.0f;
+    taDirect = !g_mmu_sq_only && ((g_ccn.qacr0 >> 2) & 7) == 4 && ((g_ccn.qacr1 >> 2) & 7) == 4;
+    ramKernel = !taDirect && !g_mmu_sq_only && ((g_ccn.qacr0 >> 2) & 7) == 3 && ((g_ccn.qacr1 >> 2) & 7) == 3;
+    if ((ramKernel ? s_nfKernelRam : s_nfKernel) && g_sh4_jit_native_kernel && (taDirect || ramKernel))
+    {
+        kk.r2 = r2;
+        kk.r8 = r8;
+        kk.c[0] = f8; kk.c[1] = f9; kk.c[2] = f10; kk.c[3] = f12; kk.c[4] = f13; kk.c[5] = f14; kk.c[6] = f15;
+        memcpy(kk.x, g_sh4.xf, sizeof(kk.x));
+        kk.one = 1.0f;
+        kk.zero = 0.0f;
+        kk.fmin2 = s_nfMin2;
+        kk.ram = g_ram;
+        kk.sq = &g_sq[0][0];
+        useKernel = 1;
+    }
+#define NF_CAT2(a, b) a##b
+#define NF_CAT(a, b) NF_CAT2(a, b)
+#define NF_L(n) NF_CAT(n, NF_SUF)
+#define NF_STOP_HERE(at) do { stop = pc + ((at) - 0x8C101BC4u); goto out; } while (0)
+#define NF_RETURN() do { stop = g_sh4.pr; goto out; } while (0)
+#define NF_SAVE() do { it->r0 = r0; it->r1 = r1; it->r3 = r3; it->r4 = r4; it->r5 = r5; it->r6 = r6; it->r7 = r7; \
+        it->r14 = r14; it->t = t; it->fpul = fpul; it->f0 = f0; it->f1 = f1; it->f2 = f2; it->f3 = f3; it->f4 = f4; \
+        it->f5 = f5; it->f6 = f6; it->f7 = f7; it->f11 = f11; it->ran = ran; \
+        sc0 = sc1 = sc2 = sc3 = sc4 = sc5 = sc6 = sc7 = sc8 = sc9 = 1.0f; } while (0)
+#define NF_REDO() do { r0 = it->r0; r1 = it->r1; r3 = it->r3; r4 = it->r4; r5 = it->r5; r6 = it->r6; r7 = it->r7; \
+        r14 = it->r14; t = it->t; fpul = it->fpul; f0 = it->f0; f1 = it->f1; f2 = it->f2; f3 = it->f3; f4 = it->f4; \
+        f5 = it->f5; f6 = it->f6; f7 = it->f7; f11 = it->f11; \
+        ran = it->ran; sz = 1; s_nfRedos++; goto L_BC4_x; } while (0)
+#define NF_RAM(off, a, at) do { u32 a_ = (a); if (((a_ ^ 0x0C000000u) & 0x1C000003u) || a_ >= 0xE0000000u) NF_STOP(at); \
+        (off) = a_ & (RAM_SIZE - 1); } while (0)
+#define NF_PAIR(fa, fb, a, at) do { u32 c_ = (a); NF_RAM(o, c_, (at)); if ((c_ & 0x03FFFFFCu) == 0x03FFFFFCu) NF_STOP(at); \
+        o2 = (o + 4) & (RAM_SIZE - 1); fa = NF_LOAD(o); fb = NF_LOAD(o2); } while (0)
+#define NF_SQ2(a, fa, fb, at) do { u32 b_ = (a) - 8; if ((b_ >> 26) != 0x38 || (b_ & 3)) NF_STOP(at); \
+        NF_PUT(&g_sq[(b_ >> 5) & 1][(b_ >> 2) & 7], (fa)); NF_PUT(&g_sq[((b_ + 4) >> 5) & 1][((b_ + 4) >> 2) & 7], (fb)); } while (0)
+#define NF_PREF_SEND(a) do { u32 p_ = (a); if ((p_ & 0xFC000000u) == 0xE0000000u) { if (s_nfDry) nf_log(0, p_); else sh4_sq_flush(p_); } \
+        else if (((p_ >> 26) & 7) == 3) EMU_PREFETCH(g_ram + (p_ & (RAM_SIZE - 32))); } while (0)
+#define NF_SEND_VTX(a) do { u32 v_ = (a), *d_; \
+        if (taDirect && !s_nfDry && !(v_ & 0x0380001Fu) && (d_ = pvr_ta_vertex8(r7)) != NULL) { d_[0] = r7; \
+            NF_PUT(d_ + 1, qw1); NF_PUT(d_ + 2, f6); NF_PUT(d_ + 3, f7); NF_PUT(d_ + 4, f0); NF_PUT(d_ + 5, f1); \
+            NF_PUT(d_ + 6, f2); NF_PUT(d_ + 7, f3); } \
+        else { if (s_nfDry && !(v_ & 0x0380001Fu)) nf_check_vtx(v_, r7, qw1, f6, f7, f0, f1, f2, f3); NF_PREF_SEND(v_); } } while (0)
+#define NF_FIPR(a0, a1, a2, a3, b0, b1, b2, b3) ((f32)((f64)(a0) * (b0) + (f64)(a1) * (b1) + (f64)(a2) * (b2) + (f64)(a3) * (b3)))
+#define NF_SPAN_OK(a, n) (!((((a) ^ 0x0C000000u) & 0x1C000003u)) && (a) < 0xE0000000u && ((a) & 0x03FFFFFFu) <= 0x04000000u - (n))
+#define NF_KERNEL() do { if (useKernel && r3 != 1) nf_kernel_run(ramKernel, &kk, &r0, &r1, &r3, &r4, &r5, &r6, &r7, &r14, &t, &fpul, \
+        &f0, &f1, &f2, &f3, &f4, &f5, &f6, &f7, &f11, &ran, &first); } while (0)
+#define NF_SUF _f
+#define NF_EXACT 0
+#define NF_CHECK_ITER() do { if (!NF_SPAN_OK(r14, 24) || !NF_SPAN_OK(r4, 20)) NF_REDO(); } while (0)
+#define NF_PAIR_H(fa, fb, a, at) do { o = (a) & (RAM_SIZE - 1); fa = NF_LOAD(o); fb = NF_LOAD((o + 4) & (RAM_SIZE - 1)); } while (0)
+#define NF_RAM_H(off, a, at) ((off) = (a) & (RAM_SIZE - 1))
+#define NF_SQ_BEGIN() do { u32 b_ = r6 - 32; if ((b_ >> 26) != 0x38 || (b_ & 31)) NF_REDO(); q = g_sq[(b_ >> 5) & 1]; } while (0)
+#define NF_SQ2_W(a, fa, fb, at, k) do { NF_PUT(&q[k], (fa)); NF_PUT(&q[(k) + 1], (fb)); } while (0)
+#define NF_SQ_PCW() (q[0] = r7)
+#define NF_RES(d, e, s) do { d = (e); NF_CAT(sc, s) = d; } while (0)
+#define NF_SCREEN() do { if (dn && ((nf_flag(sc0) + nf_flag(sc1)) + (nf_flag(sc2) + nf_flag(sc3)) + \
+            ((nf_flag(sc4) + nf_flag(sc5)) + (nf_flag(sc6) + nf_flag(sc7))) + (nf_flag(sc8) + nf_flag(sc9))) != 0.0) \
+            NF_REDO(); } while (0)
+#define NF_STOP(at) do { NF_SCREEN(); NF_STOP_HERE(at); } while (0)
+#define NF_PREF_MID(a) do { u32 p_ = (a); if ((p_ & 0xFC000000u) == 0xE0000000u) NF_REDO(); \
+        if (((p_ >> 26) & 7) == 3) EMU_PREFETCH(g_ram + (p_ & (RAM_SIZE - 32))); } while (0)
+#include "sh4_native_doa2.inc"
+#undef NF_SUF
+#undef NF_EXACT
+#undef NF_RES
+#undef NF_SCREEN
+#undef NF_STOP
+#undef NF_PREF_MID
+#undef NF_CHECK_ITER
+#undef NF_PAIR_H
+#undef NF_RAM_H
+#undef NF_SQ_BEGIN
+#undef NF_SQ2_W
+#undef NF_SQ_PCW
+#define NF_SUF _x
+#define NF_EXACT 1
+#define NF_CHECK_ITER() do { } while (0)
+#define NF_PAIR_H(fa, fb, a, at) NF_PAIR(fa, fb, a, at)
+#define NF_RAM_H(off, a, at) NF_RAM(off, a, at)
+#define NF_SQ_BEGIN() do { } while (0)
+#define NF_SQ2_W(a, fa, fb, at, k) NF_SQ2(a, fa, fb, at)
+#define NF_SQ_PCW() (g_sq[(r6 >> 5) & 1][(r6 >> 2) & 7] = r7)
+#define NF_RES(d, e, s) do { d = (e); if (dn) d = nf_dn(d); } while (0)
+#define NF_SCREEN() do { } while (0)
+#define NF_STOP(at) NF_STOP_HERE(at)
+#define NF_PREF_MID(a) NF_PREF_SEND(a)
+#include "sh4_native_doa2.inc"
+#undef NF_SUF
+#undef NF_EXACT
+#undef NF_RES
+#undef NF_SCREEN
+#undef NF_STOP
+#undef NF_PREF_MID
+#undef NF_CHECK_ITER
+#undef NF_PAIR_H
+#undef NF_RAM_H
+#undef NF_SQ_BEGIN
+#undef NF_SQ2_W
+#undef NF_SQ_PCW
+#undef NF_SPAN_OK
+#undef NF_CAT2
+#undef NF_CAT
+#undef NF_L
+#undef NF_STOP_HERE
+#undef NF_RETURN
+#undef NF_SAVE
+#undef NF_REDO
+#undef NF_KERNEL
+#undef NF_RAM
+#undef NF_PAIR
+#undef NF_SQ2
+#undef NF_PREF_SEND
+#undef NF_SEND_VTX
+#undef NF_FIPR
+out:
+    if (stop == pc && !ran)
+    {
+        g_sh4_jit_native_stats[1]++;
+        native_interpret(pc, 0xB8);
+        return;
+    }
+    g_sh4.r[0] = r0; g_sh4.r[1] = r1; g_sh4.r[3] = r3; g_sh4.r[4] = r4; g_sh4.r[5] = r5;
+    g_sh4.r[6] = r6; g_sh4.r[7] = r7; g_sh4.r[14] = r14;
+    g_sh4.t = t;
+    g_sh4.fpul = fpul;
+    NF_PUT(&g_sh4.fr[0], f0); NF_PUT(&g_sh4.fr[1], f1); NF_PUT(&g_sh4.fr[2], f2); NF_PUT(&g_sh4.fr[3], f3);
+    NF_PUT(&g_sh4.fr[4], f4); NF_PUT(&g_sh4.fr[5], f5); NF_PUT(&g_sh4.fr[6], f6); NF_PUT(&g_sh4.fr[7], f7);
+    NF_PUT(&g_sh4.fr[11], f11);
+    (void)f8; (void)f9; (void)f10; (void)f12; (void)f13; (void)f14;
+    if (!sz) sh4_set_fpscr(g_sh4.fpscr & ~FPSCR_SZ);
+    g_sh4.pc = stop;
+    g_sh4.cycles -= ran;
+    g_sh4_jit_native_stats[0]++;
+}
+
+static const NativeLoop s_nativeLoops[] = {
+    { "Windows CE Direct3D clip codes", 30, s_wceD3dClip, 0x3C, native_wce_clip, 1, 0 },
+    { "Dead or Alive 2 vertex strips", 92, s_doa2Strips, 0xB8, native_doa2_strips, 0, 1 },
+};
+
+static const NativeLoop *native_at(u32 off, int mmu)
 {
     u32 k, i;
     if (!g_sh4_jit_native) return NULL;
     for (k = 0; k < sizeof(s_nativeLoops) / sizeof(s_nativeLoops[0]); k++)
     {
         const NativeLoop *l = &s_nativeLoops[k];
-        if (off + l->count * 2 > RAM_SIZE || buf_r16(g_ram, off) != l->code[0]) continue;
+        if (l->mmu != mmu || off + l->count * 2 > RAM_SIZE || buf_r16(g_ram, off) != l->code[0]) continue;
         for (i = 1; i < l->count && buf_r16(g_ram, off + i * 2) == l->code[i]; i++) {}
         if (i == l->count) return l;
     }
     return NULL;
+}
+
+static void native_check_steps(u32 pc, const NativeLoop *l)
+{
+    Sh4Ctx before, after;
+    u32 sqBefore[2][8], sqAfter[2][8], fallbacks = g_sh4_jit_native_stats[1], k, n;
+    s32 ran;
+    int bad = 0;
+    g_sh4.pc = pc;
+    before = g_sh4;
+    if (!s_nfLog[0])
+    {
+        s_nfLog[0] = (NfSend *)calloc(NF_LOG_MAX, sizeof(NfSend));
+        s_nfLog[1] = (NfSend *)calloc(NF_LOG_MAX, sizeof(NfSend));
+    }
+    memcpy(sqBefore, g_sq, sizeof(sqBefore));
+    s_nfLogN[0] = s_nfLogN[1] = 0;
+    s_nfDry = 1;
+    l->fn(pc);
+    s_nfDry = 0;
+    if (g_sh4_jit_native_stats[1] != fallbacks) return;
+    after = g_sh4;
+    memcpy(sqAfter, g_sq, sizeof(sqAfter));
+    ran = before.cycles - after.cycles;
+    g_sh4 = before;
+    memcpy(g_sq, sqBefore, sizeof(sqBefore));
+    g_sq_flush_hook = nf_sq_hook;
+    g_sh4_irq_hold = 1;
+    for (k = 0; g_sh4.cycles > after.cycles && k < (1u << 20); k++) sh4_step();
+    g_sh4_irq_hold = 0;
+    g_sq_flush_hook = NULL;
+    g_sh4_jit_native_stats[2]++;
+    if (memcmp(g_sh4.r, after.r, sizeof(g_sh4.r)) || memcmp(g_sh4.fr, after.fr, sizeof(g_sh4.fr)) ||
+        memcmp(g_sh4.xf, after.xf, sizeof(g_sh4.xf)) || g_sh4.t != after.t || g_sh4.pc != after.pc ||
+        g_sh4.fpul != after.fpul || g_sh4.fpscr != after.fpscr || memcmp(g_sq, sqAfter, sizeof(sqAfter)))
+        bad = 1;
+    n = s_nfLogN[0] < NF_LOG_MAX ? s_nfLogN[0] : NF_LOG_MAX;
+    if (s_nfLogN[0] != s_nfLogN[1]) bad = 1;
+    for (k = 0; k < n && !bad; k++)
+        if (s_nfLog[0][k].addr != s_nfLog[1][k].addr || memcmp(s_nfLog[0][k].w, s_nfLog[1][k].w, 32)) bad = 1;
+    if (bad)
+    {
+        g_sh4_jit_native_stats[3]++;
+        LOG_INFO("[jit] native %s at %08X differs after %d instructions: pc %08X/%08X t %u/%u fpul %08X/%08X fpscr %08X/%08X sends %u/%u",
+                 l->name, pc, ran, after.pc, g_sh4.pc, after.t, g_sh4.t, after.fpul, g_sh4.fpul, after.fpscr, g_sh4.fpscr,
+                 s_nfLogN[0], s_nfLogN[1]);
+        for (k = 0; k < 16; k++)
+            if (g_sh4.r[k] != after.r[k] || g_sh4.fr[k] != after.fr[k])
+                LOG_INFO("[jit]   r%u %08X/%08X fr%u %08X/%08X", k, after.r[k], g_sh4.r[k], k, after.fr[k], g_sh4.fr[k]);
+        for (k = 0; k < n; k++)
+            if (s_nfLog[0][k].addr != s_nfLog[1][k].addr || memcmp(s_nfLog[0][k].w, s_nfLog[1][k].w, 32))
+            {
+                u32 w;
+                LOG_INFO("[jit]   send %u: %08X/%08X", k, s_nfLog[0][k].addr, s_nfLog[1][k].addr);
+                for (w = 0; w < 8; w++) LOG_INFO("[jit]     w%u %08X/%08X", w, s_nfLog[0][k].w[w], s_nfLog[1][k].w[w]);
+                break;
+            }
+    }
 }
 
 void sh4_jit_native_call(u32 pc, const void *loop)
@@ -1276,6 +1772,11 @@ void sh4_jit_native_call(u32 pc, const void *loop)
     if (!g_sh4_jit_native_check)
     {
         l->fn(pc);
+        return;
+    }
+    if (l->steps)
+    {
+        native_check_steps(pc, l);
         return;
     }
     before = g_sh4;
@@ -1310,7 +1811,9 @@ static u32 compile_at(u32 off, u32 pc, u32 fpMode, int tier2)
     if (s_memWords - (s_pairEnd > s_pos ? s_pairEnd : s_pos) < max * 96 + 256 + HOT_WORDS + COLD_WORDS ||
         s_blockCount >= MAX_BLOCKS)
         sh4_jit_flush();
-    n = (fpMode & MMU_MODE) ? scan_block_mmu(off, pc, ops, &endsWithBranch, max) : scan_block(off, ops, &endsWithBranch, max);
+    n = (fpMode & MMU_MODE) ? scan_block_mmu(off, pc, ops, &endsWithBranch, max)
+        : tier2             ? scan_region(off, ops, &endsWithBranch, max)
+                            : scan_block(off, ops, &endsWithBranch, max);
     if (!n) return 0;
     memset(&info, 0, sizeof(info));
     info.fpMode = fpMode & ~(MMU_MODE | MMU_MD);
@@ -1337,9 +1840,9 @@ static u32 compile_at(u32 off, u32 pc, u32 fpMode, int tier2)
         if (r) return r;
     }
     info.libPoll = LIBPOLL_BIT(off) != 0;
-    if ((fpMode & MMU_MODE) && !tier2)
+    if (!tier2)
     {
-        const NativeLoop *l = native_at(off);
+        const NativeLoop *l = native_at(off, (fpMode & MMU_MODE) != 0);
         if (l)
         {
             static u32 s_nativeSeen;
@@ -1520,12 +2023,12 @@ static u32 branch_target(u16 op, u32 pc)
 static u32 loop_head(u32 pc)
 {
     u32 ops[SH4_JIT_MAX_INSNS2], n, ends, head, last;
-    n = scan_block(pc & (RAM_SIZE - 1), ops, &ends, SH4_JIT_MAX_INSNS2);
+    n = scan_region(pc & (RAM_SIZE - 1), ops, &ends, SH4_JIT_MAX_INSNS2);
     if (!ends) return pc;
     head = branch_target((u16)ops[n - 1], pc + (n - 1) * 2);
     if (!head || head > pc || pc - head > 256) return pc;
     if (head == pc) return pc;
-    n = scan_block(head & (RAM_SIZE - 1), ops, &ends, SH4_JIT_MAX_INSNS2);
+    n = scan_region(head & (RAM_SIZE - 1), ops, &ends, SH4_JIT_MAX_INSNS2);
     last = head + (n - 1) * 2;
     return ends && branch_target((u16)ops[n - 1], last) == head && last >= pc ? head : pc;
 }
@@ -1548,6 +2051,7 @@ static u32 tier2_compile(u32 idx, u32 pc)
     s_blocks[idx - 1].tier2 = 1;
     head = loop_head(pc);
     if (LIBWAIT_BIT(head & (RAM_SIZE - 1)) || LIBWAIT_BIT(pc & (RAM_SIZE - 1))) return idx;
+    if (native_at(head & (RAM_SIZE - 1), 0) || native_at(pc & (RAM_SIZE - 1), 0)) return idx;
     oldIdx = find_block(head, mode);
     if (oldIdx && s_blocks[oldIdx - 1].tier2 && oldIdx != idx) return idx;
     newIdx = compile_ex(head, mode, 1);
@@ -1629,6 +2133,7 @@ void sh4_jit_run(s32 cycles)
 {
     g_sh4.jitRam = g_ram;
     g_sh4.jitFloatMin = 1.17549435e-38f;
+    g_sh4.jitFloatMin2 = (f64)1.17549435e-38f * (f64)1.17549435e-38f;
     g_sh4.jitFloatZero = 0.0f;
     g_sh4.jitFloatOne = 1.0f;
     g_sh4.jitCode = s_codeBits;
@@ -1922,6 +2427,28 @@ int sh4_jit_init(void *execMem, u32 size, void (*flushIcache)(void *addr, u32 le
     c.cap = s_memWords;
     c.overflow = 0;
     if (sh4_jit_gen_trampoline(&c, &enter, &s_exit) != 0) return -1;
+    {
+        u32 *kernel, ram;
+        s_nfKernel = s_nfKernelRam = NULL;
+        for (ram = 0; ram < 2; ram++)
+        {
+            u32 at = c.pos;
+            NfKernelFn *fn = ram ? &s_nfKernelRam : &s_nfKernel;
+            if (sh4_jit_gen_doa2_kernel(&c, &kernel, (int)ram) != 0) continue;
+            LOG_INFO("[jit] Dead or Alive 2 vertex kernel%s: %u words", ram ? " (to RAM)" : "", c.pos - at);
+#if defined(SH4_JIT_ABI_ELFV1)
+            {
+                FnDesc *d = ram ? &s_nfKernelRamDesc : &s_nfKernelDesc;
+                d->entry = (u64)(uintptr_t)kernel;
+                d->toc = ((const u64 *)(const void *)&sh4_jit_run)[1];
+                d->env = 0;
+                *fn = (NfKernelFn)(void *)d;
+            }
+#else
+            *fn = (NfKernelFn)(void *)kernel;
+#endif
+        }
+    }
     s_firstBlockWord = (c.pos + 15) & ~15u;
     if (s_flush) s_flush(s_mem, c.pos * 4);
 #if defined(SH4_JIT_ABI_ELFV1)
@@ -1998,8 +2525,10 @@ int g_sh4_jit_mark_blocks;
 volatile int g_sh4_jit_phase;
 u32 *g_sh4_jit_mmu_op_counts;
 int g_sh4_jit_direct_indirect = 1;
+int g_sh4_jit_ras = 1;
 int g_sh4_jit_side_exits = 1;
 int g_sh4_jit_skips = 1;
+int g_sh4_jit_joins = 1;
 int g_sh4_jit_tier2 = 1;
 int g_sh4_jit_tier2_log;
 int g_sh4_jit_fast_fpu;

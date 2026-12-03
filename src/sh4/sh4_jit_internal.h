@@ -67,6 +67,24 @@ struct Sh4JitGenOut
 u32 sh4_jit_gen_block(PpcCode *c, u32 pc, const u32 *ops, u32 n, int endsWithBranch, const Sh4JitGenInfo *info);
 
 int sh4_jit_gen_trampoline(PpcCode *c, u32 **enter, u32 **exit);
+
+struct NfK
+{
+    u32 r0, r1, r3, r4, r5, r6, r7, r14, t, fpul;
+    f32 f[9];
+    s32 ran, limit;
+    u32 r2, r8;
+    u32 taLeft, done;
+    f32 c[7];
+    f32 x[16];
+    f32 one, zero;
+    u32 tmp;
+    u32 pFlagsB, pR4, pR14, pFpul, pR0;
+    f64 fmin2;
+    u8 *ram;
+    u32 *sq, *ta;
+};
+int sh4_jit_gen_doa2_kernel(PpcCode *c, u32 **entry, int ram);
 void sh4_jit_gen_refill_copy(PpcCode *c, u32 *out[2][2]);
 
 struct Sh4JitLookup

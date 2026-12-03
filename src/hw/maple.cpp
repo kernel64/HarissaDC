@@ -33,6 +33,7 @@
 #define MAPLE_FUNC_CLOCK         0x08000000u
 #define MAPLE_FUNC_VIBRATION     0x00010000u
 #define MAPLE_FUNC_LIGHT_GUN     0x80000000u
+#define MAPLE_FUNC_KEYBOARD      0x40000000u
 
 #define VMU_BLOCKS     256
 #define VMU_ROOT       255
@@ -59,6 +60,89 @@ struct Rumble
 };
 static Rumble s_rumble[4];
 static int s_rumblePlugged = 1;
+static int s_kbPort = -1, s_kbSeen;
+static u8 s_kbModifiers, s_kbKeys[6];
+
+void maple_set_keyboard_port(int port)
+{
+    s_kbPort = port >= 0 && port < 4 ? port : -1;
+}
+
+int maple_keyboard_port(void)
+{
+    return s_kbPort;
+}
+
+int maple_controller1_port(void)
+{
+    return s_kbPort == 0 ? 2 : 0;
+}
+
+void maple_set_keyboard_keys(u8 modifiers, const u8 keys[6])
+{
+    s_kbModifiers = modifiers;
+    memcpy(s_kbKeys, keys, 6);
+}
+
+static unsigned us_key(char ch)
+{
+    static const char unshifted[] = "1234567890\0\0\0\0\0-=[]\\\0;'`,./", shifted[] = "!@#$%^&*()\0\0\0\0\0_+{}|\0:\"~<>?";
+    int i;
+    if (ch >= 'a' && ch <= 'z') return 0x04u + (unsigned)(ch - 'a');
+    if (ch == ' ') return 0x2Cu;
+    for (i = 0; i < (int)sizeof(unshifted) - 1; i++)
+    {
+        if (unshifted[i] && unshifted[i] == ch) return 0x1Eu + (unsigned)i;
+        if (shifted[i] && shifted[i] == ch) return (0x1Eu + (unsigned)i) | 0x100u;
+    }
+    return 0;
+}
+
+static const struct { u8 hid; char normal, shift, altgr; } s_azerty[] = {
+    { 0x14, 'a', 0, 0 }, { 0x1A, 'z', 0, 0 }, { 0x04, 'q', 0, 0 }, { 0x1D, 'w', 0, 0 }, { 0x33, 'm', 0, 0 },
+    { 0x1E, '&', '1', 0 }, { 0x1F, 0, '2', '~' }, { 0x20, '"', '3', '#' }, { 0x21, '\'', '4', '{' },
+    { 0x22, '(', '5', '[' }, { 0x23, '-', '6', '|' }, { 0x24, 0, '7', '`' }, { 0x25, '_', '8', '\\' },
+    { 0x26, 0, '9', '^' }, { 0x27, 0, '0', '@' }, { 0x2D, ')', 0, ']' }, { 0x2E, '=', '+', '}' },
+    { 0x2F, '^', 0, 0 }, { 0x30, '$', 0, 0 }, { 0x31, '*', 0, 0 }, { 0x32, '*', 0, 0 }, { 0x34, 0, '%', 0 },
+    { 0x35, 0, 0, 0 }, { 0x10, ',', '?', 0 }, { 0x36, ';', '.', 0 }, { 0x37, ':', '/', 0 }, { 0x38, '!', 0, 0 },
+    { 0x64, '<', '>', 0 },
+};
+
+void maple_keyboard_from_layout(int layout, u8 *modifiers, u8 keys[6])
+{
+    u8 in[6], mods = *modifiers;
+    int shift = (mods & (DC_KB_LSHIFT | DC_KB_RSHIFT)) != 0, altGr = (mods & DC_KB_RALT) != 0, outShift = -1, i, n = 0;
+    if (layout != MAPLE_KB_AZERTY) return;
+    memcpy(in, keys, 6);
+    memset(keys, 0, 6);
+    for (i = 0; i < 6; i++)
+    {
+        u8 k = in[i];
+        unsigned code = k;
+        int e;
+        if (!k) continue;
+        for (e = 0; e < (int)(sizeof(s_azerty) / sizeof(s_azerty[0])); e++)
+            if (s_azerty[e].hid == k) break;
+        if (e < (int)(sizeof(s_azerty) / sizeof(s_azerty[0])))
+        {
+            char normal = s_azerty[e].normal;
+            if (normal >= 'a' && normal <= 'z')
+                code = us_key(normal);
+            else
+            {
+                char ch = altGr ? s_azerty[e].altgr : shift ? s_azerty[e].shift : normal;
+                code = ch ? us_key(ch) : 0;
+                if (!code) continue;
+                outShift = (code & 0x100u) != 0;
+            }
+        }
+        keys[n++] = (u8)code;
+    }
+    if (altGr) mods &= (u8)~DC_KB_RALT;
+    if (outShift >= 0)
+        mods = (u8)((mods & ~(DC_KB_LSHIFT | DC_KB_RSHIFT)) | (outShift ? (mods & DC_KB_RSHIFT ? DC_KB_RSHIFT : DC_KB_LSHIFT) : 0));
+    *modifiers = mods;
+}
 
 void maple_set_pad(int port, const MaplePad *pad)
 {
@@ -368,15 +452,71 @@ static int rumble_command(int port, u32 cmd, u32 from, u32 dataAddr, u32 words, 
     return 1;
 }
 
+static void keyboard_info(u32 data)
+{
+    mem_write32(data + 0, MAPLE_FUNC_KEYBOARD);
+    mem_write32(data + 4, 0x80000502u);
+    mem_write32(data + 8, 0);
+    mem_write32(data + 12, 0);
+    mem_write8(data + 16, 0xFF);
+    mem_write8(data + 17, 0);
+    write_string(data + 18, "Keyboard", 30);
+    write_string(data + 48, "Produced By or Under License From SEGA ENTERPRISES,LTD.", 60);
+    mem_write16(data + 108, 0x01AE);
+    mem_write16(data + 110, 0x01F5);
+}
+
+static int keyboard_command(int port, u32 frame, u32 dataAddr, u32 recv)
+{
+    u32 cmd = frame & 0xFF, to = (frame >> 8) & 0xFF, from = (frame >> 16) & 0xFF;
+    u32 self = (u32)(port << 6) | 0x20, d, i;
+    if ((to & 0x20) == 0) return 0;
+    switch (cmd)
+    {
+    case MAPLE_CMD_DEVICE_REQUEST:
+    case MAPLE_CMD_ALL_STATUS:
+        keyboard_info(response(recv, cmd == 1 ? MAPLE_RESP_DEVICE_INFO : MAPLE_RESP_ALL_STATUS, from, self, 28));
+        return 1;
+    case MAPLE_CMD_RESET:
+    case MAPLE_CMD_SHUTDOWN:
+    case MAPLE_CMD_SET_CONDITION:
+        response(recv, MAPLE_RESP_ACK, from, self, 0);
+        return 1;
+    case MAPLE_CMD_GET_CONDITION:
+        if (mem_read32(dataAddr) != MAPLE_FUNC_KEYBOARD) break;
+        if (!s_kbSeen)
+        {
+            s_kbSeen = 1;
+            LOG_INFO("[maple] the game reads the keyboard on port %d", port);
+        }
+        d = response(recv, MAPLE_RESP_DATA, from, self, 3);
+        mem_write32(d, MAPLE_FUNC_KEYBOARD);
+        mem_write8(d + 4, s_kbModifiers);
+        mem_write8(d + 5, 0);
+        for (i = 0; i < 6; i++) mem_write8(d + 6 + i, s_kbKeys[i]);
+        return 1;
+    default:
+        break;
+    }
+    if (s_logged < 16)
+    {
+        s_logged++;
+        LOG_WARN("[maple] keyboard: unhandled command %u", cmd);
+    }
+    response(recv, MAPLE_RESP_UNKNOWN_CMD, from, self, 0);
+    return 1;
+}
+
 static int device_command(int port, u32 frame, u32 dataAddr, u32 recv)
 {
     const MaplePad *pad = &s_pads[port];
     u32 cmd = frame & 0xFF, to = (frame >> 8) & 0xFF, from = (frame >> 16) & 0xFF, words = frame >> 24;
-    u32 self = (u32)(port << 6) | 0x20 | (port == 0 ? 0x01 : 0) | (s_rumblePlugged ? 0x02 : 0);
+    u32 self = (u32)(port << 6) | 0x20 | (port == maple_controller1_port() ? 0x01 : 0) | (s_rumblePlugged ? 0x02 : 0);
+    if (port == s_kbPort) return keyboard_command(port, frame, dataAddr, recv);
     if (!pad->connected) return 0;
     if ((to & 0x20) == 0)
     {
-        if (port == 0 && (to & 0x1F) == 0x01) return vmu_command(port, cmd, from, dataAddr, words, recv);
+        if (port == maple_controller1_port() && (to & 0x1F) == 0x01) return vmu_command(port, cmd, from, dataAddr, words, recv);
         if (s_rumblePlugged && (to & 0x1F) == 0x02) return rumble_command(port, cmd, from, dataAddr, words, recv);
         return 0;
     }
@@ -473,6 +613,9 @@ void maple_reset(void)
     }
     s_pads[0].connected = 1;
     s_logged = 0;
+    s_kbSeen = 0;
+    s_kbModifiers = 0;
+    memset(s_kbKeys, 0, sizeof(s_kbKeys));
     memset(s_rumble, 0, sizeof(s_rumble));
     for (i = 0; i < 4; i++) s_rumble[i].ast = 19;
 }

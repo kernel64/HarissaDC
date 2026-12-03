@@ -1,5 +1,35 @@
 # Changes
 
+## 0.4.1 (2026-12-03)
+
+**New**
+
+- **Dreamcast keyboard** (#53): a USB keyboard or a chatpad on the Xbox works as the Dreamcast keyboard. **The Typing of the Dead** gets it by itself. A French AZERTY keyboard types the letters printed on its keys (**Settings > Controls > Keyboard layout**: Auto, QWERTY or AZERTY; Auto picks AZERTY when the console is in French).
+
+**Faster**
+
+- **Dead or Alive 2**: fights at about 57 fps (about 40 before).
+- **Ecco the Dolphin: Defender of the Future**: 59-60 fps in play and in the intro (51 and 38-50 before) (#62).
+- **Looney Tunes: Space Race**: the intro at 60 fps (40 before), races at about 50 (29 before) (#63).
+- **Resident Evil 2 (Europe)**: The intro videos aren't great, but the gameplay is fine, just as fast as the USA version, and the display settings menu no longer causes slowdowns. (#50).
+- **Tomb Raider: The Last Revelation** self-boot CDI copies now get the Windows CE speed-ups (#51).
+- **Sega GT**: menus and 2D screens at 30 pictures a second, as on a Dreamcast (2 before) (#59).
+- A lighter graphics renderer: most 3D games use less of the Xbox's time per picture.
+
+**Fixed**
+
+- **Speed Devils**: black screen after the intro (#56).
+- **Soldier of Fortune**: white screen at startup, instead of the copyright and logo screens (#54).
+- **Tomb Raider Chronicles**: the game stopped when Lara looked around (#52).
+- **Looney Tunes: Space Race**: the characters were flat yellow shapes (#63).
+- **Soulcalibur**: half of the screen brown for a moment in the intro (#55).
+- **Vanishing Point**: bands across the screen when a car is overtaken (#60).
+
+**Known issues**
+
+- NeoGeo Battle Coliseum is not working yet.
+- Looney Tunes: Space Race's races, Unreal Tournament and Dragon Riders stay below 60 fps in their heaviest scenes.
+
 ## 0.4.0 (2026-11-26)
 
 **New**

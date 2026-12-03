@@ -73,6 +73,41 @@ int disc_info_read_file(const char *path, DiscInfo *out)
     return r;
 }
 
+static int s_winceFound;
+
+static void find_wince_kernel(const char *name, u32 fad, u32 size, int dir)
+{
+    char base[32];
+    int i;
+    (void)fad;
+    (void)size;
+    if (dir) return;
+    for (i = 0; i < 31 && name[i] && name[i] != ';'; i++) base[i] = name[i];
+    base[i] = 0;
+    if (!_stricmp(base, "0WINCEOS.BIN")) s_winceFound = 1;
+}
+
+int disc_info_uses_wince(const char *path, const DiscInfo *info)
+{
+    u8 sector[2048];
+    char boot[17];
+    Disc *d;
+    u32 base;
+    if (info->peripherals & DISC_INFO_USES_WINDOWS_CE) return 1;
+    d = disc_open(path);
+    if (!d) return 0;
+    s_winceFound = 0;
+    base = iso_base_fad(d);
+    if (base && disc_read(d, base, 1, sector, 2048) == 1 && !memcmp(sector, "SEGA", 4))
+    {
+        field(boot, sector + 0x60, 16);
+        if (!_stricmp(boot, "0WINCEOS.BIN")) s_winceFound = 1;
+        else iso_list_root(d, base, find_wince_kernel);
+    }
+    disc_close(d);
+    return s_winceFound;
+}
+
 void disc_info_region(const DiscInfo *info, char *out, int size)
 {
     static const struct { char c; const char *name; } areas[] = { { 'U', "USA" }, { 'J', "Japan" }, { 'E', "Europe" } };

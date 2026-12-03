@@ -85,6 +85,7 @@ static IDirect3DSurface9 *s_rt, *s_depth, *s_back;
 static IDirect3DSurface9 *s_rtWide, *s_depthWide;
 static IDirect3DVertexDeclaration9 *s_decl;
 static IDirect3DVertexShader9 *s_vs;
+static int s_volBuilding;
 static IDirect3DPixelShader9 *s_ps[2048];
 static IDirect3DTexture9 *s_fogTex;
 int g_xb_pal_shader;
@@ -96,6 +97,11 @@ static u32 s_fogHash;
 extern int g_xb_fog, g_xb_trans_depth, g_xb_tex_filter;
 static TaScene s_scene;
 static XVtx s_batch[BATCH_VERTICES];
+static TaVertex s_braw[BATCH_VERTICES];
+static int s_batchRaw, s_rawBound;
+static IDirect3DVertexDeclaration9 *s_declRaw;
+static IDirect3DVertexShader9 *s_vsRaw;
+int g_xb_raw_vertices = 1;
 static u16 s_idx[BATCH_VERTICES * 3];
 static u32 s_idxN;
 static u32 s_batchN;
@@ -194,6 +200,22 @@ static const char s_vsSource[] =
     "struct VIN { float4 pos : POSITION; float4 base : COLOR0; float4 offs : COLOR1; float2 uv : TEXCOORD0; float fw : TEXCOORD1; float3 pl : TEXCOORD2; };\n"
     "struct VOUT { float4 pos : POSITION; float4 base : COLOR0; float4 offs : COLOR1; float2 uv : TEXCOORD0; float fw : TEXCOORD1; float3 pl : TEXCOORD2; };\n"
     "VOUT main(VIN v) { VOUT o; o.pos = v.pos; o.base = v.base; o.offs = v.offs; o.uv = v.uv; o.fw = v.fw; o.pl = v.pl; return o; }\n";
+
+static const char s_vsRawSource[] =
+    "float4 k0 : register(c0);\n"
+    "float4 k1 : register(c1);\n"
+    "struct VIN { float3 pos : POSITION; float2 uv : TEXCOORD0; float4 base : COLOR0; float4 offs : COLOR1; };\n"
+    "struct VOUT { float4 pos : POSITION; float4 base : COLOR0; float4 offs : COLOR1; float2 uv : TEXCOORD0; float fw : TEXCOORD1; float3 pl : TEXCOORD2; };\n"
+    "VOUT main(VIN v)\n"
+    "{\n"
+    "  VOUT o;\n"
+    "  float z = min(max(v.pos.z, 1e-9), 1e6);\n"
+    "  float w = 1.0 / z;\n"
+    "  w = w + w * (1.0 - z * w);\n"
+    "  o.pos = float4((v.pos.x * k0.x - k0.y) * w, (1.0 - v.pos.y * k0.z) * w, min(v.pos.z * k0.w, 1.0) * w, w);\n"
+    "  o.base = v.base; o.offs = v.offs; o.uv = v.uv * k1.xy; o.fw = w; o.pl = float3(0, 0, 0);\n"
+    "  return o;\n"
+    "}\n";
 
 static const char s_psSource[] =
     "sampler tex : register(s0);\n"
@@ -509,7 +531,24 @@ void xb_pvr_tex_stats(u32 *decodes, f64 *decodeMs, f64 *uploadMs)
     s_texDecodeTicks = s_texUploadTicks = 0;
 }
 
-static IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp);
+static EMU_NOINLINE IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp);
+
+static EMU_INLINE IDirect3DTexture9 *texture_hit(u32 tcw, u32 tsp)
+{
+    u32 sizeBits = tsp & 0x3F, fmt = (tcw >> 27) & 7, palGen, hash, i;
+    int indexed = g_xb_pal_shader && fmt >= 5;
+    if (indexed) tcw &= fmt == 5 ? ~(63u << 21) : ~(3u << 25);
+    palGen = indexed ? 1 : fmt >= 5 ? palette_key(tcw, fmt) : 0;
+    hash = (tcw * 2654435761u ^ sizeBits * 40503u) & (TEX_SLOTS - 1);
+    for (i = 0; i < TEX_SLOTS; i++)
+    {
+        const TexEntry *t = &s_tex[(hash + i) & (TEX_SLOTS - 1)];
+        if (!t->used) return NULL;
+        if (t->tcw == tcw && t->sizeBits == sizeBits && t->palGen == palGen)
+            return vram_written_since(t->vramOff, t->vramBytes, t->stamp) ? NULL : t->tex;
+    }
+    return NULL;
+}
 
 static IDirect3DTexture9 *get_texture(u32 tcw, u32 tsp)
 {
@@ -530,12 +569,13 @@ static IDirect3DTexture9 *get_texture(u32 tcw, u32 tsp)
                 return f->tex;
             }
         }
-    r = get_texture_inner(tcw, tsp);
+    r = texture_hit(tcw, tsp);
+    if (!r) r = get_texture_inner(tcw, tsp);
     s_rTexLookup += prof_ticks() - t;
     return r;
 }
 
-static IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp)
+static EMU_NOINLINE IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp)
 {
     u64 t0, t1;
     u32 sizeBits = tsp & 0x3F, w = 8u << ((tsp >> 3) & 7), h = 8u << (tsp & 7);
@@ -683,8 +723,33 @@ static void set_plane(XVtx *o, const RawVtx *r)
 static RECT s_clipOut[4];
 static int s_clipOutN = -1;
 
+static void bind_xvtx(void)
+{
+    if (!s_rawBound) return;
+    s_dev->SetVertexDeclaration(s_decl);
+    s_dev->SetVertexShader(s_vs);
+    s_rawBound = 0;
+}
+
 static void draw_batch(void)
 {
+    if (s_batchRaw)
+    {
+        f32 k[8] = { s_xScale, s_xOff, s_yScale, s_depthScale, s_uMul, s_vMul, 0.0f, 0.0f };
+        if (!s_rawBound)
+        {
+            s_dev->SetVertexDeclaration(s_declRaw);
+            s_dev->SetVertexShader(s_vsRaw);
+            s_rawBound = 1;
+        }
+        s_dev->SetVertexShaderConstantF(0, k, 2);
+        if (s_idxN)
+            s_dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, s_batchN, s_idxN / 3, s_idx, D3DFMT_INDEX16, s_braw, sizeof(TaVertex));
+        else if (s_batchN >= 3)
+            s_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, s_batchN / 3, s_braw, sizeof(TaVertex));
+        return;
+    }
+    bind_xvtx();
     if (s_idxN)
         s_dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, s_batchN, s_idxN / 3, s_idx, D3DFMT_INDEX16, s_batch, sizeof(XVtx));
     else if (s_batchN >= 3)
@@ -693,7 +758,7 @@ static void draw_batch(void)
 
 static XVtx *s_volVtx;
 static u32 s_volN, s_volCap;
-static int s_volBuilding, s_volOk;
+static int s_volOk;
 
 static void draw_batch(void);
 
@@ -721,6 +786,7 @@ static void vol_draw(u32 from, u32 n)
     while (n >= 3)
     {
         u32 c = n > BATCH_VERTICES ? BATCH_VERTICES : n - n % 3;
+        bind_xvtx();
         s_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, c / 3, &s_volVtx[from], sizeof(XVtx));
         s_rCalls++;
         s_rVerts += c;
@@ -801,6 +867,7 @@ static u32 uv_inside(const TaStrip *s)
 {
     u32 k, r = 3;
     const f32 lo = -0.001f, hi = 1.001f;
+    if (s->uvIn != TA_UV_UNKNOWN) return s->uvIn;
     for (k = 0; k < s->count && r; k++)
     {
         const TaVertex *v = &s_scene.verts[s->first + k];
@@ -816,12 +883,8 @@ static int s_passSorted;
 static u32 s_pass;
 static int s_depthPass;
 
-struct RsEntry
-{
-    D3DRENDERSTATETYPE state;
-    DWORD value;
-};
-static RsEntry s_rsCache[32];
+static D3DRENDERSTATETYPE s_rsState[32];
+static u64 s_rsValue[32];
 static u32 s_rsCount;
 static DWORD s_sampCache[8];
 static IDirect3DTexture9 *s_texCache;
@@ -842,17 +905,17 @@ static void rs(D3DRENDERSTATETYPE state, DWORD value)
 {
     u32 i;
     for (i = 0; i < s_rsCount; i++)
-        if (s_rsCache[i].state == state)
+        if (s_rsState[i] == state)
         {
-            if (s_rsCache[i].value == value) return;
-            s_rsCache[i].value = value;
+            if (s_rsValue[i] == value) return;
+            s_rsValue[i] = value;
             s_dev->SetRenderState(state, value);
             return;
         }
     if (s_rsCount < 32)
     {
-        s_rsCache[s_rsCount].state = state;
-        s_rsCache[s_rsCount].value = value;
+        s_rsState[s_rsCount] = state;
+        s_rsValue[s_rsCount] = value;
         s_rsCount++;
     }
     s_dev->SetRenderState(state, value);
@@ -1070,7 +1133,7 @@ static void put_vertices(XVtx *o, const TaVertex *v, u32 n)
         f32 za = a->z > 1e-9f ? (a->z < 1e6f ? a->z : 1e6f) : 1e-9f;
         f32 zb = b->z > 1e-9f ? (b->z < 1e6f ? b->z : 1e6f) : 1e-9f;
         f32 wa = 1.0f / za, wb = 1.0f / zb;
-        f32 da = za * ds < 1.0f ? za * ds : 1.0f, db = zb * ds < 1.0f ? zb * ds : 1.0f;
+        f32 da = a->z * ds < 1.0f ? a->z * ds : 1.0f, db = b->z * ds < 1.0f ? b->z * ds : 1.0f;
         f32 xa = (a->x * xs - xo) * wa, xb = (b->x * xs - xo) * wb;
         f32 ya = (1.0f - a->y * ys) * wa, yb = (1.0f - b->y * ys) * wb;
         f32 ua = a->u * um, ub = b->u * um, va = a->v * vm, vb = b->v * vm;
@@ -1097,16 +1160,126 @@ static void put_vertices(XVtx *o, const TaVertex *v, u32 n)
     if (k < n) put_vertex(&o[k], &v[k], &v[k]);
 }
 
+static int raw_ok(const TaStrip *s)
+{
+    if (s_modVols && ((s->pcw >> 7) & 1)) return 0;
+    return g_xb_raw_vertices && s_pullU == 0.0f && !s_exactDepth && !s_depthHuge && !s_volBuilding;
+}
+
+static EMU_NOINLINE void batch_switch(int raw)
+{
+    if (s_batchN) flush();
+    s_batchRaw = raw;
+}
+
+static EMU_INLINE void batch_mode(int raw)
+{
+    if (raw != s_batchRaw) batch_switch(raw);
+}
+
+static EMU_INLINE int tri_huge(const TaVertex *a, const TaVertex *b, const TaVertex *c)
+{
+    return fabsf(a->x) >= 1e30f || fabsf(a->y) >= 1e30f || fabsf(b->x) >= 1e30f || fabsf(b->y) >= 1e30f ||
+           fabsf(c->x) >= 1e30f || fabsf(c->y) >= 1e30f;
+}
+
+#define XY_HUGE_BITS 0x7149F2CAu
+static EMU_INLINE u32 xy_maybe_huge(const TaVertex *v)
+{
+    u32 x, y;
+    memcpy(&x, &v->x, 4);
+    memcpy(&y, &v->y, 4);
+    return ((XY_HUGE_BITS - 1 - (x & 0x7FFFFFFFu)) | (XY_HUGE_BITS - 1 - (y & 0x7FFFFFFFu))) >> 31;
+}
+
+static EMU_INLINE f32 tri_area(const TaVertex *a, const TaVertex *b, const TaVertex *c)
+{
+    return (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+}
+
+static EMU_INLINE int tri_kept(f32 area, u32 cull)
+{
+    return !(area == 0 || (cull == 2 && area < 0) || (cull == 3 && area > 0));
+}
+
+static void put_tri(XVtx *o, const TaVertex *a, const TaVertex *b, const TaVertex *c, const TaVertex *ca,
+                    const TaVertex *cb)
+{
+    const f32 xs = s_xScale, xo = s_xOff, ys = s_yScale, ds = s_depthScale, um = s_uMul, vm = s_vMul;
+    f32 za = a->z > 1e-9f ? (a->z < 1e6f ? a->z : 1e6f) : 1e-9f;
+    f32 zb = b->z > 1e-9f ? (b->z < 1e6f ? b->z : 1e6f) : 1e-9f;
+    f32 zc = c->z > 1e-9f ? (c->z < 1e6f ? c->z : 1e6f) : 1e-9f;
+    f32 wa = 1.0f / za, wb = 1.0f / zb, wc = 1.0f / zc;
+    f32 da = a->z * ds < 1.0f ? a->z * ds : 1.0f, db = b->z * ds < 1.0f ? b->z * ds : 1.0f,
+        dc = c->z * ds < 1.0f ? c->z * ds : 1.0f;
+    f32 xa = (a->x * xs - xo) * wa, xb = (b->x * xs - xo) * wb, xc = (c->x * xs - xo) * wc;
+    f32 ya = (1.0f - a->y * ys) * wa, yb = (1.0f - b->y * ys) * wb, yc = (1.0f - c->y * ys) * wc;
+    o[0].x = xa;
+    o[1].x = xb;
+    o[2].x = xc;
+    o[0].y = ya;
+    o[1].y = yb;
+    o[2].y = yc;
+    o[0].z = da * wa;
+    o[1].z = db * wb;
+    o[2].z = dc * wc;
+    o[0].w = o[0].fogW = wa;
+    o[1].w = o[1].fogW = wb;
+    o[2].w = o[2].fogW = wc;
+    o[0].base = ca->base;
+    o[0].offs = ca->offset;
+    o[1].base = cb->base;
+    o[1].offs = cb->offset;
+    o[2].base = c->base;
+    o[2].offs = c->offset;
+    o[0].u = a->u * um;
+    o[1].u = b->u * um;
+    o[2].u = c->u * um;
+    o[0].v = a->v * vm;
+    o[1].v = b->v * vm;
+    o[2].v = c->v * vm;
+}
+
 static void draw_strip_tri(const TaStrip *s, u32 k)
 {
     u32 cull = (s->isp >> 27) & 3, gouraud = (s->pcw >> 1) & 1;
     const TaVertex *v = &s_scene.verts[s->first + k];
     const TaVertex *a = (k & 1) ? &v[1] : &v[0], *b = (k & 1) ? &v[0] : &v[1], *c = &v[2];
-    f32 area = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+    f32 area = tri_area(a, b, c);
     XVtx *o;
-    if (area == 0 || (cull == 2 && area < 0) || (cull == 3 && area > 0)) return;
+    if (!tri_kept(area, cull) || ((xy_maybe_huge(a) | xy_maybe_huge(b) | xy_maybe_huge(c)) && tri_huge(a, b, c)))
+        return;
+    batch_mode(raw_ok(s) && a->z >= 1e-9f && b->z >= 1e-9f && c->z >= 1e-9f);
     if (s_batchN + 3 > BATCH_VERTICES) flush();
+    if (s_batchRaw)
+    {
+        TaVertex *r = &s_braw[s_batchN];
+        r[0] = *a;
+        r[1] = *b;
+        r[2] = *c;
+        if (!gouraud)
+        {
+            r[0].base = r[1].base = c->base;
+            r[0].offset = r[1].offset = c->offset;
+        }
+        s_idx[s_idxN] = (u16)s_batchN;
+        s_idx[s_idxN + 1] = (u16)(s_batchN + 1);
+        s_idx[s_idxN + 2] = (u16)(s_batchN + 2);
+        s_idxN += 3;
+        s_batchN += 3;
+        return;
+    }
     o = &s_batch[s_batchN];
+    if (s_pullU == 0.0f && !s_exactDepth && !s_depthHuge)
+    {
+        put_tri(o, a, b, c, gouraud ? a : c, gouraud ? b : c);
+        s_idx[s_idxN] = (u16)s_batchN;
+        s_idx[s_idxN + 1] = (u16)(s_batchN + 1);
+        s_idx[s_idxN + 2] = (u16)(s_batchN + 2);
+        s_idxN += 3;
+        s_batchN += 3;
+        return;
+    }
     s_midU = (a->u + b->u + c->u) * (1.0f / 3.0f);
     s_midV = (a->v + b->v + c->v) * (1.0f / 3.0f);
     put_vertex(&o[0], a, gouraud ? a : c);
@@ -1121,7 +1294,7 @@ static void draw_strip_tri(const TaStrip *s, u32 k)
 
 static void draw_strip(const TaStrip *s)
 {
-    u32 k, n = s->count, base, idx0, cull = (s->isp >> 27) & 3;
+    u32 k, n = s->count, base, idx0, huge, cull = (s->isp >> 27) & 3;
     const TaVertex *v = &s_scene.verts[s->first];
     int flat = !((s->pcw >> 1) & 1);
     if (flat && n <= BATCH_VERTICES && !s_exactDepth && s_pullU == 0.0f)
@@ -1134,6 +1307,7 @@ static void draw_strip(const TaStrip *s)
         for (k = 0; k + 2 < n; k++) draw_strip_tri(s, k);
         return;
     }
+    batch_mode(raw_ok(s));
     if (s_batchN + n > BATCH_VERTICES || s_idxN + 3 * (n - 2) > BATCH_VERTICES * 3) flush();
     base = s_batchN;
     if (s_pullU != 0.0f)
@@ -1147,21 +1321,42 @@ static void draw_strip(const TaStrip *s)
         s_midU = su / (f32)n;
         s_midV = sv / (f32)n;
     }
-    if (s_pullU == 0.0f && !s_exactDepth && !s_depthHuge) put_vertices(&s_batch[base], v, n);
+    if (s_batchRaw) memcpy(&s_braw[base], v, n * sizeof(TaVertex));
+    else if (s_pullU == 0.0f && !s_exactDepth && !s_depthHuge) put_vertices(&s_batch[base], v, n);
     else
         for (k = 0; k < n; k++) put_vertex(&s_batch[base + k], &v[k], &v[k]);
     s_batchN += n;
     idx0 = s_idxN;
-    for (k = 0; k + 2 < n; k++)
+    for (k = 0, huge = 0; k < n; k++) huge |= xy_maybe_huge(&v[k]);
+    for (k = 0; k + 3 < n; k += 2)
     {
-        u32 i0 = (k & 1) ? k + 1 : k, i1 = (k & 1) ? k : k + 1, i2 = k + 2;
-        const TaVertex *a = &v[i0], *b = &v[i1], *c = &v[i2];
-        f32 area = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
-        if (area == 0 || (cull == 2 && area < 0) || (cull == 3 && area > 0)) continue;
-        s_idx[s_idxN] = (u16)(base + i0);
-        s_idx[s_idxN + 1] = (u16)(base + i1);
-        s_idx[s_idxN + 2] = (u16)(base + i2);
-        s_idxN += 3;
+        const TaVertex *a = &v[k], *b = &v[k + 1], *c = &v[k + 2], *d = &v[k + 3];
+        f32 even = tri_area(a, b, c), odd = tri_area(c, b, d);
+        if (tri_kept(even, cull) && !(huge && tri_huge(a, b, c)))
+        {
+            s_idx[s_idxN] = (u16)(base + k);
+            s_idx[s_idxN + 1] = (u16)(base + k + 1);
+            s_idx[s_idxN + 2] = (u16)(base + k + 2);
+            s_idxN += 3;
+        }
+        if (tri_kept(odd, cull) && !(huge && tri_huge(c, b, d)))
+        {
+            s_idx[s_idxN] = (u16)(base + k + 2);
+            s_idx[s_idxN + 1] = (u16)(base + k + 1);
+            s_idx[s_idxN + 2] = (u16)(base + k + 3);
+            s_idxN += 3;
+        }
+    }
+    if (k + 2 < n)
+    {
+        const TaVertex *a = &v[k], *b = &v[k + 1], *c = &v[k + 2];
+        if (tri_kept(tri_area(a, b, c), cull) && !(huge && tri_huge(a, b, c)))
+        {
+            s_idx[s_idxN] = (u16)(base + k);
+            s_idx[s_idxN + 1] = (u16)(base + k + 1);
+            s_idx[s_idxN + 2] = (u16)(base + k + 2);
+            s_idxN += 3;
+        }
     }
     if (s_idxN == idx0) s_batchN = base;
 }
@@ -1198,6 +1393,7 @@ static void sort_tri_keys(TriKey *keys, u32 n)
     static u32 tmpCap;
     static u32 count[2048];
     u32 pass, i;
+    TriKey *src = keys, *dst;
     if (n < 2) return;
     if (tmpCap < n)
     {
@@ -1210,21 +1406,50 @@ static void sort_tri_keys(TriKey *keys, u32 n)
             return;
         }
     }
+    dst = tmp;
     for (pass = 0; pass < 3; pass++)
     {
-        TriKey *src = (pass & 1) ? tmp : keys, *dst = (pass & 1) ? keys : tmp;
-        u32 shift = pass * 11, sum = 0;
+        u32 shift = pass * 11, sum = 0, prev = (src[0].z >> shift) & 0x7FF, run = 0, mixed = 0, pos;
+        TriKey *t;
         memset(count, 0, sizeof(count));
-        for (i = 0; i < n; i++) count[(src[i].z >> shift) & 0x7FF]++;
+        for (i = 0; i < n; i++)
+        {
+            u32 b = (src[i].z >> shift) & 0x7FF;
+            if (b != prev)
+            {
+                count[prev] += run;
+                prev = b;
+                run = 0;
+                mixed = 1;
+            }
+            run++;
+        }
+        if (!mixed) continue;
+        count[prev] += run;
         for (i = 0; i < 2048; i++)
         {
             u32 c = count[i];
             count[i] = sum;
             sum += c;
         }
-        for (i = 0; i < n; i++) dst[count[(src[i].z >> shift) & 0x7FF]++] = src[i];
+        prev = (src[0].z >> shift) & 0x7FF;
+        pos = count[prev];
+        for (i = 0; i < n; i++)
+        {
+            u32 b = (src[i].z >> shift) & 0x7FF;
+            if (b != prev)
+            {
+                count[prev] = pos;
+                prev = b;
+                pos = count[b];
+            }
+            dst[pos++] = src[i];
+        }
+        t = src;
+        src = dst;
+        dst = t;
     }
-    memcpy(keys, tmp, n * sizeof(TriKey));
+    if (src != keys) memcpy(keys, src, n * sizeof(TriKey));
 }
 
 static u32 *s_listIdx[5], s_listN[5], s_listCap;
@@ -1246,13 +1471,21 @@ static int list_index_build(void)
         if (!s_listCap) return 0;
     }
     memset(s_listN, 0, sizeof(s_listN));
+    u32 cur = ~0u, pos = 0;
     for (i = 0; i < n; i++)
     {
         const TaStrip *s = &s_scene.strips[i];
         __dcbt(8 * sizeof(TaStrip), s);
         if (s->pass != s_pass || s->count < 3 || s->list > 4) continue;
-        s_listIdx[s->list][s_listN[s->list]++] = i;
+        if (s->list != cur)
+        {
+            if (cur != ~0u) s_listN[cur] = pos;
+            cur = s->list;
+            pos = s_listN[cur];
+        }
+        s_listIdx[cur][pos++] = i;
     }
+    if (cur != ~0u) s_listN[cur] = pos;
     return 1;
 }
 
@@ -1539,6 +1772,7 @@ static void mod_tris(u32 first, u32 count, u32 cull)
             for (j = 1; j + 1 < n; j++)
             {
                 const u32 idx[3] = { 0, j, j + 1 };
+                batch_mode(0);
                 if (s_batchN + 3 > BATCH_VERTICES) flush();
                 for (i = 0; i < 3; i++)
                 {
@@ -1551,6 +1785,7 @@ static void mod_tris(u32 first, u32 count, u32 cull)
             }
             continue;
         }
+        batch_mode(0);
         if (s_batchN + 3 > BATCH_VERTICES) flush();
         for (i = 0; i < 3; i++)
         {
@@ -1649,6 +1884,7 @@ static void draw_mod_volumes(int w, int h)
         q[i].base = (255 - scale) << 24;
     }
     flush();
+    batch_mode(0);
     o = &s_batch[0];
     put_vertex(&o[0], &q[0], &q[0]);
     put_vertex(&o[1], &q[1], &q[1]);
@@ -1844,6 +2080,7 @@ static void rtt_finish(u32 addr, int w, int h, u32 stride)
         q[k].w = 1.0f;
         q[k].fogW = 1.0f;
     }
+    bind_xvtx();
     s_dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(XVtx));
     src.x1 = 0; src.y1 = 0; src.x2 = tw; src.y2 = th;
     s_dev->Resolve(D3DRESOLVE_RENDERTARGET0, &src, slot->tex, NULL, 0, 0, NULL, 0.0f, 0, NULL);
@@ -1888,6 +2125,7 @@ static void side_query(int w, int h, int rtW, int rtH)
     s_dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_GREATEREQUAL);
     s_dev->SetTexture(0, NULL);
     s_dev->SetPixelShader(pixel_shader(0x20 | (2 << 6)));
+    bind_xvtx();
     s_sideQuery->Issue(D3DISSUE_BEGIN);
     s_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 4, q, sizeof(XVtx));
     s_sideQuery->Issue(D3DISSUE_END);
@@ -2052,6 +2290,8 @@ static void render_frame(void)
     s_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
     s_dev->SetVertexDeclaration(s_decl);
     s_dev->SetVertexShader(s_vs);
+    s_rawBound = 0;
+    s_batchRaw = 0;
     fog_setup();
     s_dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, g_xb_fog ? s_scene.bgColorFog : s_scene.bgColor, depth_of(s_scene.bgDepth), 0);
     passes = ta_scene_passes(&s_scene);
@@ -2754,6 +2994,23 @@ int xb_pvr_init(IDirect3DDevice9 *dev)
     {
         dev->CreateVertexShader((const DWORD *)code->GetBufferPointer(), &s_vs);
         code->Release();
+    }
+    {
+        static const D3DVERTEXELEMENT9 declRaw[] = {
+            { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+            { 0, 12, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+            { 0, 20, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0 },
+            { 0, 24, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 1 },
+            D3DDECL_END()
+        };
+        dev->CreateVertexDeclaration(declRaw, &s_declRaw);
+        code = compile(s_vsRawSource, "vs_3_0", NULL);
+        if (code)
+        {
+            dev->CreateVertexShader((const DWORD *)code->GetBufferPointer(), &s_vsRaw);
+            code->Release();
+        }
+        if (!s_declRaw || !s_vsRaw) g_xb_raw_vertices = 0;
     }
     s_dev = dev;
     if (!s_rt || !s_depth || !s_back || !s_decl || !s_vs || !s_decode || !pixel_shader(1))
