@@ -271,7 +271,7 @@ Box art
 ================================================================
 Box art is downloaded at run time from libretro-thumbnails
 (https://thumbnails.libretro.com and its GitHub copy,
-https://github.com/libretro-thumbnails, Dreamcast and Atomiswave) and the game
+https://github.com/libretro-thumbnails, Dreamcast, NAOMI and Atomiswave) and the game
 list from libretro-database (https://github.com/libretro/libretro-database);
 none of it is included here.
 
@@ -328,3 +328,74 @@ Zorlon, ELOTROLADO.NET, SEGARETRO.ORG and Sakuragi @ emutalk.net, gathered by
 flyinghead. Flycast is licensed under the GNU General Public License, version 2
 or (at your option) any later version; these tables are distributed in
 HarissaDC under version 2 of that licence (the LICENSE file).
+
+================================================================
+NAOMI and Atomiswave tables - MAME (BSD-3-Clause)
+================================================================
+third_party/mame-naomi/ holds facts and tables from MAME
+(https://github.com/mamedev/mame), only their values:
+- naomi_sets.txt (installed as naomi/naomi.dat): the ROM sets' names,
+  titles, chips, CRCs, sizes, offsets, keys and IDs, from MAME 0.289's
+  -listxml and its naomi.cpp driver;
+- sega_315_5881_tables.h: the 315-5881 protection chip's tables (Andreas
+  Naive, Olivier Galibert, David Haywood; 315-5881_crypt.cpp);
+- naomigd_des_tables.h: the DIMM board's DES tables (Olivier Galibert;
+  naomigd.cpp);
+- awboard_tables.h: the Atomiswave ROM board's cipher tables (Olivier
+  Galibert, Andreas Naive; awboard.cpp).
+Each table file carries its BSD-3-Clause notice:
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+================================================================
+System font of the built-in BIOS - Sony Fixed, JIS Fixed (X.Org bitmap fonts)
+================================================================
+The font games read from the BIOS ROM is built from the bitmap fonts in
+third_party/bios-font/ (unmodified copies from X.Org's font-sony-misc 1.0.4
+and font-jis-misc 1.0.4, https://www.x.org/releases/individual/font/);
+Sega's font is not included.
+- jiskan24.bdf (JIS Fixed 24x24, JIS X 0208-1983): "from JIS X 9052-1983,
+  by permission to use".
+- 12x24.bdf, 12x24rk.bdf, 8x16.bdf (Sony Fixed):
+
+Copyright 1989 by Sony Corp.
+
+Permission to use, copy, modify, and distribute this software and
+its documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notices appear in all copies and
+that both those copyright notices and this permission notice appear
+in supporting documentation, and that the name of Sony Corp.
+not be used in advertising or publicity pertaining to distribution
+of the software without specific, written prior permission.  Sony
+Corp. makes no representations about the suitability of this
+software for any purpose.  It is provided "as is" without express or
+implied warranty.
+
+SONY DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS, IN NO EVENT SHALL SONY BE LIABLE FOR ANY
+SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER
+RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF
+CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

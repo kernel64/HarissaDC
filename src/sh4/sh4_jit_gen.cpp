@@ -128,6 +128,10 @@ struct Gen
     u32 prev2;
     int srInR5;
     int fpulFr;
+    int fpulReg;
+    int fpulEarly;
+    const u32 *ops;
+    u32 nOps, index;
     int fpscrValid;
     u32 fpscrPos;
     int tPend, tSense;
@@ -191,14 +195,22 @@ static void fwd_drop_reg(Gen *g, u32 n)
         if (g->fwd[i].used && (g->fwd[i].base == n || g->fwd[i].src == n)) g->fwd[i].used = 0;
 }
 
-static void fwd_clear(Gen *g)
+static void fwd_clear_mem(Gen *g)
 {
     u32 i;
     for (i = 0; i < 4; i++) g->fwd[i].used = 0;
 }
 
+static void fwd_clear(Gen *g)
+{
+    fwd_clear_mem(g);
+    g->fpulReg = -1;
+    g->fpulEarly = -1;
+}
+
 static u32 def(Gen *g, u32 n)
 {
+    if (g->fpulReg == (int)n) g->fpulReg = -1;
     g->lastDef = (u8)n;
     g->lastDefPrev = g->reg[n];
     g->reg[n] = RS_DIRTY;
@@ -211,6 +223,7 @@ static u32 def(Gen *g, u32 n)
 static u32 rw(Gen *g, u32 n)
 {
     get(g, n);
+    if (g->fpulReg == (int)n) g->fpulReg = -1;
     g->reg[n] = RS_DIRTY;
     g->known &= ~(1u << n);
     g->litWhy[n] = 5;
@@ -253,6 +266,19 @@ static struct ByteFloatInit
         for (int i = 0; i < 256; i++) s_byteFloat[i] = (f32)i;
     }
 } s_byteFloatInit;
+
+static f32 s_int16Float[512];
+static struct Int16FloatInit
+{
+    Int16FloatInit()
+    {
+        for (int i = 0; i < 256; i++)
+        {
+            s_int16Float[i] = (f32)((i - 128) * 256);
+            s_int16Float[256 + i] = (f32)i;
+        }
+    }
+} s_int16FloatInit;
 
 static u32 FH(u32 n) { return 14 + n; }
 
@@ -401,14 +427,14 @@ static void gen_exit_lookup(PpcCode *c, int mmu, int md, const u32 *exit)
             slow[7] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
             ppc_lwz(c, 6, MMU_TC_OFF_RAM_DELTA, 5);
             ppc_add(c, 4, 3, 6);
-            ppc_rlwinm(c, 4, 4, 1, 7, 29);
+            ppc_rlwinm(c, 4, 4, 1, 31 - g_ram_bits, 29);
             ram = ppc_b_fwd(c);
             ppc_patch_here(c, p1);
         }
         ppc_rlwinm(c, 4, 3, 6, 29, 31);
         ppc_cmplwi(c, 0, 4, 3);
         slow[2] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
-        ppc_rlwinm(c, 4, 3, 1, 7, 29);
+        ppc_rlwinm(c, 4, 3, 1, 31 - g_ram_bits, 29);
         if (ram) ppc_patch_here(c, ram);
         if (mmu)
         {
@@ -445,8 +471,22 @@ static void gen_exit_lookup(PpcCode *c, int mmu, int md, const u32 *exit)
             ppc_patch_here(c, miss[1]);
             ppc_patch_here(c, miss[2]);
         }
-        ppc_load_ptr_const(c, 5, ppc_addr_of(l->ramBlock));
-        ppc_lwzx(c, 4, 5, 4);
+        {
+#if defined(SH4_JIT_ABI_XBOX)
+            const u32 ptrShift = 2;
+#else
+            const u32 ptrShift = 3;
+#endif
+            ppc_load_ptr_const(c, 5, ppc_addr_of(l->ramBlockDir));
+            ppc_rlwinm(c, 6, 4, 32 - (13 - ptrShift), 32 - (g_ram_bits - 12 + ptrShift), 31 - ptrShift);
+#if defined(SH4_JIT_ABI_XBOX)
+            ppc_lwzx(c, 5, 5, 6);
+#else
+            ppc_ldx(c, 5, 5, 6);
+#endif
+            ppc_rlwinm(c, 4, 4, 0, 19, 29);
+            ppc_lwzx(c, 4, 5, 4);
+        }
         ppc_cmpwi(c, 0, 4, 0);
         slow[3] = ppc_bc_fwd(c, 12, 0, PPC_EQ);
         ppc_mulli(c, 4, 4, (s32)l->blockSize);
@@ -898,7 +938,7 @@ int sh4_jit_gen_doa2_kernel(PpcCode *c, u32 **entry, int ram)
         ppc_lis(c, 4, 0x1C00); ppc_ori(c, 4, 4, 3); ppc_xoris(c, 5, (reg), 0x0C00); ppc_and_(c, 5, 5, 4); \
         TO_SINGLE(4, 0, PPC_EQ); \
         ppc_lis(c, 4, (s32)(s16)0xE000); ppc_cmplw(c, 0, (reg), 4); TO_SINGLE(4, 0, PPC_LT); \
-        ppc_rlwinm(c, 5, (reg), 0, 8, 31); ppc_li32u(c, 4, 0x01000000u - (len)); ppc_cmplw(c, 0, 5, 4); \
+        ppc_rlwinm(c, 5, (reg), 0, 32 - g_ram_bits, 31); ppc_li32u(c, 4, RAM_SIZE - (len)); ppc_cmplw(c, 0, 5, 4); \
         TO_SINGLE(12, 0, PPC_GT); \
         ppc_add(c, (host), GRAM, 5); if (add) ppc_addi(c, (host), (host), (add)); } while (0)
         ppc_cmpwi(c, 0, G3, 1);
@@ -999,7 +1039,7 @@ int sh4_jit_gen_doa2_kernel(PpcCode *c, u32 **entry, int ram)
         ppc_lis(c, 4, (s32)(s16)0xE000);
         ppc_cmplw(c, 0, 5, 4);
         TO_SINGLE(4, 0, PPC_LT);
-        ppc_rlwinm(c, 5, 5, 0, 8, 31);
+        ppc_rlwinm(c, 5, 5, 0, 32 - g_ram_bits, 31);
         ppc_lfsx(c, va.s, GRAM, 5);
         ppc_li(c, 10, 54);
         ppc_patch_here(c, j);
@@ -1035,7 +1075,7 @@ int sh4_jit_gen_doa2_kernel(PpcCode *c, u32 **entry, int ram)
         ppc_lis(c, 4, (s32)(s16)0xE000);
         ppc_cmplw(c, 0, 5, 4);
         TO_SINGLE(4, 0, PPC_LT);
-        ppc_rlwinm(c, 5, 5, 0, 8, 31);
+        ppc_rlwinm(c, 5, 5, 0, 32 - g_ram_bits, 31);
         ppc_lfsx(c, vb.s, GRAM, 5);
         ppc_li(c, 12, 54);
         ppc_patch_here(c, j);
@@ -1145,10 +1185,10 @@ int sh4_jit_gen_doa2_kernel(PpcCode *c, u32 **entry, int ram)
     ppc_lis(c, 5, (s32)(s16)0xE000);
     ppc_cmplw(c, 0, G14, 5);
     ppc_cmplw(c, 1, G4, 5);
-    ppc_rlwinm(c, 7, G14, 0, 8, 31);
-    ppc_rlwinm(c, 8, G4, 0, 8, 31);
-    ppc_li32u(c, 9, 0x00FFFFE8);
-    ppc_li32u(c, 10, 0x00FFFFF0);
+    ppc_rlwinm(c, 7, G14, 0, 32 - g_ram_bits, 31);
+    ppc_rlwinm(c, 8, G4, 0, 32 - g_ram_bits, 31);
+    ppc_li32u(c, 9, RAM_SIZE - 0x18);
+    ppc_li32u(c, 10, RAM_SIZE - 0x10);
     exitA[nExit++] = ppc_bc_fwd(c, 4, 0, PPC_LT);
     ppc_cmplw(c, 0, 7, 9);
     exitA[nExit++] = ppc_bc_fwd(c, 4, 1, PPC_LT);
@@ -1267,14 +1307,14 @@ int sh4_jit_gen_doa2_kernel(PpcCode *c, u32 **entry, int ram)
     ppc_lis(c, 5, (s32)(s16)0xE000);
     ppc_cmplw(c, 0, 11, 5);
     abortA[nAbort++] = ppc_bc_fwd(c, 4, 0, PPC_LT);
-    ppc_rlwinm(c, 6, 11, 0, 8, 31);
-    ppc_li32u(c, 5, 0x00FFFFF8);
+    ppc_rlwinm(c, 6, 11, 0, 32 - g_ram_bits, 31);
+    ppc_li32u(c, 5, RAM_SIZE - 8);
     ppc_cmplw(c, 0, 6, 5);
     abortA[nAbort++] = ppc_bc_fwd(c, 12, 0, PPC_GT);
     ppc_add(c, 6, GRAM, 6);
     ppc_li(c, 5, 512);
     ppc_dcbt(c, 6, 5);
-    ppc_rlwinm(c, 4, 12, 0, 8, 31);
+    ppc_rlwinm(c, 4, 12, 0, 32 - g_ram_bits, 31);
     ppc_add(c, 4, GRAM, 4);
     ppc_dcbt(c, 4, 5);
     ppc_fadd(c, 5, 5, 6);
@@ -1312,7 +1352,7 @@ int sh4_jit_gen_doa2_kernel(PpcCode *c, u32 **entry, int ram)
     ppc_lis(c, 4, (s32)(s16)0xE000);
     ppc_cmplw(c, 0, 5, 4);
     abortA[nAbort++] = ppc_bc_fwd(c, 4, 0, PPC_LT);
-    ppc_rlwinm(c, 5, 5, 0, 8, 31);
+    ppc_rlwinm(c, 5, 5, 0, 32 - g_ram_bits, 31);
     ppc_lfsx(c, F3, GRAM, 5);
     ppc_li(c, 0, 54);
     ppc_patch_here(c, noLoad);
@@ -1487,7 +1527,7 @@ static void exit_to(Gen *g, u32 target)
         {
             const u8 *e = (const u8 *)sh4_mmu_tc() + ((target >> 10) & 4095) * MMU_TC_ENTRY;
             u32 tag0 = (((target >> 10) << 1) | (u32)g->info->md) + 1;
-            u32 delta0 = ((phys & 0x00FFFFFFu) & ~0x3FFu) - (target & ~0x3FFu), guard[2], *site;
+            u32 delta0 = ((phys & (RAM_SIZE - 1)) & ~0x3FFu) - (target & ~0x3FFu), guard[2], *site;
             reload(g);
             ppc_load_ptr_const(c, 4, ppc_addr_of(e));
             ppc_lwz(c, 6, MMU_TC_OFF_TAG_READ, 4);
@@ -1502,7 +1542,7 @@ static void exit_to(Gen *g, u32 target)
             guard[1] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
             site = c->buf + c->pos;
             ppc_put(c, ppc_b_word(site, site + 1));
-            if (!c->overflow) sh4_jit_add_link(site, site + 1, target, phys, link_mode(g), 0);
+            if (!c->overflow) sh4_jit_add_link(site, site + 1, target, phys, link_mode(g), 0, NULL);
             ppc_patch_here(c, guard[0]);
             ppc_patch_here(c, guard[1]);
         }
@@ -1524,13 +1564,20 @@ static void exit_to(Gen *g, u32 target)
     }
     if (linkable)
     {
-        u32 *site;
+        u32 *site, *look = NULL;
+        int deferred = (!g->info->mmu || (target >= 0x80000000u && target < 0xC0000000u)) && target <= g->start;
         reload(g);
         site = c->buf + c->pos;
         ppc_put(c, ppc_b_word(site, site + 1));
+        if (g->info->fpAny && deferred)
+        {
+            ppc_li32(c, 3, target);
+            ppc_stw(c, 3, OFF_PC, R_CTX);
+            emit_epilogue(g);
+            look = c->buf + c->pos;
+        }
         if (!c->overflow && !g->info->dry)
-            sh4_jit_add_link(site, site + 1, target, off, link_mode(g),
-                             (!g->info->mmu || (target >= 0x80000000u && target < 0xC0000000u)) && target <= g->start);
+            sh4_jit_add_link(site, site + 1, target, off, link_mode(g), deferred, look);
         if (g->info->fpAny)
         {
             ppc_li32(c, 3, target);
@@ -1684,7 +1731,7 @@ static void mirror_path(Gen *g, const ColdStub *s)
         }
         else ppc_mr(c, 0, s->reg);
     }
-    ppc_rlwinm(c, 4, 3, 0, 8, size == 4 ? 29 : size == 2 ? 30 : 31);
+    ppc_rlwinm(c, 4, 3, 0, 32 - g_ram_bits, size == 4 ? 29 : size == 2 ? 30 : 31);
     if (store)
     {
         ppc_rlwinm(c, 6, 4, 28, 4, 31);
@@ -1734,7 +1781,7 @@ static void mirror_path(Gen *g, const ColdStub *s)
 static void fast_addr(Gen *g, u32 ra, u32 me)
 {
     ppc_rlwinm(g->c, 4, ra, 0, 3, me);
-    if (g->info->mirror) ppc_rlwinm(g->c, 4, 4, 0, 8, 5);
+    if (g->info->mirror) ppc_rlwinm(g->c, 4, 4, 0, 32 - g_ram_bits, 5);
 }
 
 static void store_recheck(PpcCode *c, const ColdStub *s, int size)
@@ -1884,7 +1931,7 @@ static void emit_cold_stub(Gen *g, const ColdStub *s)
             ppc_cmpwi(c, 0, 6, -1);
             miss = ppc_bc_fwd(c, 12, 0, PPC_EQ);
             ppc_add(c, 4, 3, 6);
-            ppc_rlwinm(c, 4, 4, 0, 8, alignEnd);
+            ppc_rlwinm(c, 4, 4, 0, 32 - g_ram_bits, alignEnd);
             code = code_test(g, s->size);
             if (s->size == 1) ppc_xori(c, 4, 4, 3);
             else if (s->size == 2) ppc_xori(c, 4, 4, 2);
@@ -2080,25 +2127,27 @@ static u32 code_test(Gen *g, int size);
 static u32 mmu_translate_inline(Gen *g, int size, int store, u32 *br)
 {
     PpcCode *c = g->c;
-    u32 nb = 0, tlb, done = 0, hit, alignEnd = size == 4 ? 29 : size == 2 ? 30 : 31;
+    u32 nb = 0, done = 0, hit, alignEnd = size == 4 ? 29 : size == 2 ? 30 : 31;
     int md = g->info->md;
-    if (md || !g_mmu_lut[0] || !g_mmu_lut[1]) ppc_cmpwi(c, 0, 3, 0);
     if (md)
     {
-        tlb = ppc_bc_fwd(c, 4, 0, PPC_LT);
-        ppc_rlwinm(c, 6, 3, 3, 29, 31);
-        ppc_cmplwi(c, 0, 6, 5);
-        br[nb++] = ppc_bc_fwd(c, 12, 0, PPC_GT);
-        ppc_rlwinm(c, 4, 3, 6, 29, 31);
-        ppc_cmplwi(c, 0, 4, 3);
-        br[nb++] = ppc_bc_fwd(c, 4, 0, PPC_EQ);
-        ppc_rlwinm(c, 4, 3, 0, 8, alignEnd);
+        u32 other;
+        ppc_rlwinm(c, 6, 3, 6, 26, 31);
+        ppc_ori(c, 6, 6, 8);
+        ppc_cmplwi(c, 0, 6, 0x2B);
+        other = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+        ppc_rlwinm(c, 4, 3, 0, 32 - g_ram_bits, alignEnd);
         if (store) br[nb++] = code_test(g, size);
         done = ppc_b_fwd(c);
-        ppc_patch_here(c, tlb);
+        ppc_patch_here(c, other);
+        ppc_cmpwi(c, 0, 3, 0);
+        br[nb++] = ppc_bc_fwd(c, 12, 0, PPC_LT);
     }
     else if (!g_mmu_lut[0] || !g_mmu_lut[1])
+    {
+        ppc_cmpwi(c, 0, 3, 0);
         br[nb++] = ppc_bc_fwd(c, 12, 0, PPC_LT);
+    }
     if (g_mmu_lut[0] && g_mmu_lut[1])
     {
         ppc_rlwinm(c, 6, 3, 22, 10, 29);
@@ -2107,7 +2156,7 @@ static u32 mmu_translate_inline(Gen *g, int size, int store, u32 *br)
         ppc_cmpwi(c, 0, 6, -1);
         br[nb++] = ppc_bc_fwd(c, 12, 0, PPC_EQ);
         ppc_add(c, 4, 3, 6);
-        ppc_rlwinm(c, 4, 4, 0, 8, alignEnd);
+        ppc_rlwinm(c, 4, 4, 0, 32 - g_ram_bits, alignEnd);
         if (done) ppc_patch_here(c, done);
         return nb;
     }
@@ -2141,7 +2190,7 @@ static u32 mmu_translate_inline(Gen *g, int size, int store, u32 *br)
         }
     }
     ppc_add(c, 4, 3, R_TC_DELTA);
-    ppc_rlwinm(c, 4, 4, 0, 8, alignEnd);
+    ppc_rlwinm(c, 4, 4, 0, 32 - g_ram_bits, alignEnd);
     if (done) ppc_patch_here(c, done);
     return nb;
 }
@@ -2376,7 +2425,7 @@ static void emit_load(Gen *g, u32 rd, int size)
         return;
     }
     slow = ram_check(g);
-    ppc_rlwinm(c, 4, 3, 0, 8, size == 4 ? 29 : size == 2 ? 30 : 31);
+    ppc_rlwinm(c, 4, 3, 0, 32 - g_ram_bits, size == 4 ? 29 : size == 2 ? 30 : 31);
     if (size == 1) ppc_xori(c, 4, 4, 3);
     else if (size == 2) ppc_xori(c, 4, 4, 2);
     ppc_load_ptr(c, 5, OFF_JRAM, R_CTX);
@@ -2505,7 +2554,7 @@ static void emit_store(Gen *g, u32 rs, int size)
     PpcCode *c = g->c;
     u32 sq = size == 4 && !g->info->mmu ? sq_inline(g, rs, 0) : 0, oc = oc_inline(g, rs, size, 1), slow, slow2;
     g->wrote = 1;
-    fwd_clear(g);
+    fwd_clear_mem(g);
     if (g->info->mmu)
     {
         if (size == 4 && g->sqHint)
@@ -2542,7 +2591,7 @@ static void emit_store(Gen *g, u32 rs, int size)
         return;
     }
     slow = ram_check(g);
-    ppc_rlwinm(c, 4, 3, 0, 8, size == 4 ? 29 : size == 2 ? 30 : 31);
+    ppc_rlwinm(c, 4, 3, 0, 32 - g_ram_bits, size == 4 ? 29 : size == 2 ? 30 : 31);
     ppc_rlwinm(c, 6, 4, 28, 4, 31);
     ppc_load_ptr(c, 5, OFF_JCODE, R_CTX);
     ppc_lbzx(c, 6, 5, 6);
@@ -2903,7 +2952,7 @@ static void emit_fload(Gen *g, u32 n)
         return;
     }
     slow = ram_check(g);
-    ppc_rlwinm(c, 4, 3, 0, 8, 29);
+    ppc_rlwinm(c, 4, 3, 0, 32 - g_ram_bits, 29);
     ppc_load_ptr(c, 5, OFF_JRAM, R_CTX);
     ppc_lfsx(c, FH(n), 5, 4);
     add_cold(g, slow, COLD_FLOAD, (int)n, 0);
@@ -2919,7 +2968,7 @@ static void emit_fstore(Gen *g, u32 m)
         u32 br[MMU_MAX_AT], nb;
         f = fget(g, m);
         g->wrote = 1;
-        fwd_clear(g);
+        fwd_clear_mem(g);
         if (g->sqHint)
         {
             br[0] = sq_check_mmu(g);
@@ -2938,7 +2987,7 @@ static void emit_fstore(Gen *g, u32 m)
     f = fget(g, m);
     sq = sq_inline(g, f, 1);
     g->wrote = 1;
-    fwd_clear(g);
+    fwd_clear_mem(g);
     if (fastmem(g))
     {
         u32 site = c->pos, fault;
@@ -2953,7 +3002,7 @@ static void emit_fstore(Gen *g, u32 m)
         return;
     }
     slow = ram_check(g);
-    ppc_rlwinm(c, 4, 3, 0, 8, 29);
+    ppc_rlwinm(c, 4, 3, 0, 32 - g_ram_bits, 29);
     ppc_rlwinm(c, 6, 4, 28, 4, 31);
     ppc_load_ptr(c, 5, OFF_JCODE, R_CTX);
     ppc_lbzx(c, 6, 5, 6);
@@ -3050,7 +3099,7 @@ static void fmov_store(Gen *g, u32 m)
             f1 = 3;
         }
         g->wrote = 1;
-        fwd_clear(g);
+        fwd_clear_mem(g);
         if (g->sqHint)
         {
             br[0] = sq_check_mmu(g);
@@ -3140,6 +3189,73 @@ static void fpscr_flip(Gen *g, u32 bits)
     g->fpscrPos = c->pos;
 }
 
+static void emit_int_to_float(Gen *g, u32 d, u32 r)
+{
+    PpcCode *c = g->c;
+    u32 slow, done;
+    ppc_srawi(c, 4, r, 8);
+    ppc_addi(c, 4, 4, 128);
+    ppc_cmplwi(c, 0, 4, 255);
+    slow = ppc_bc_fwd(c, 12, 0, PPC_GT);
+    ppc_load_ptr_const(c, 6, ppc_addr_of(s_int16Float));
+    ppc_rlwinm(c, 4, 4, 2, 22, 29);
+    ppc_rlwinm(c, 5, r, 2, 22, 29);
+    ppc_addi(c, 5, 5, 1024);
+    ppc_lfsx(c, d, 6, 4);
+    ppc_lfsx(c, 2, 6, 5);
+    ppc_fadds(c, d, d, 2);
+    done = ppc_b_fwd(c);
+    ppc_patch_here(c, slow);
+    ppc_extsw(c, 3, r);
+    ppc_std(c, 3, OFF_TEMP64, R_CTX);
+    ppc_lfd(c, d, OFF_TEMP64, R_CTX);
+    ppc_fcfid(c, d, d);
+    ppc_frsp(c, d, d);
+    ppc_patch_here(c, done);
+}
+
+static int plain_int_op(u16 op, u32 *w)
+{
+    u32 n = (op >> 8) & 15, lo = op & 15, mid = op & 0xFF;
+    *w = n;
+    switch (op >> 12)
+    {
+    case 0x2: return lo >= 8;
+    case 0x3: return lo != 1 && lo != 4 && lo != 5 && lo != 9 && lo != 0xD;
+    case 0x4:
+        if (lo == 0xC || lo == 0xD) return 1;
+        return mid == 0x00 || mid == 0x01 || mid == 0x04 || mid == 0x05 || mid == 0x08 || mid == 0x09 || mid == 0x10 ||
+               mid == 0x11 || mid == 0x15 || mid == 0x18 || mid == 0x19 || mid == 0x20 || mid == 0x21 || mid == 0x24 ||
+               mid == 0x25 || mid == 0x28 || mid == 0x29;
+    case 0x6: return lo == 3 || lo >= 7;
+    case 0x7: case 0xE: return 1;
+    case 0x8: *w = 16; return n == 8;
+    case 0xC: *w = 0; return n >= 8 && n <= 0xB;
+    }
+    return 0;
+}
+
+static void lds_float_early(Gen *g, u32 m)
+{
+    u32 k, w, written = 0;
+    if (g->inSlot || g->fp == FP_UNKNOWN || (g->fp & FPSCR_PR) || !g->ops) return;
+    for (k = g->index + 1; k < g->nOps && k <= g->index + 8; k++)
+    {
+        u16 op = (u16)g->ops[k];
+        if ((op & 0xF0FF) == 0xF02D)
+        {
+            if (written)
+            {
+                emit_int_to_float(g, fdef(g, (op >> 8) & 15), get(g, m));
+                g->fpulEarly = (int)k;
+            }
+            return;
+        }
+        if (!plain_int_op(op, &w)) return;
+        if (w == m) written = 1;
+    }
+}
+
 static int emit_fpu(Gen *g, u16 op)
 {
     PpcCode *c = g->c;
@@ -3147,11 +3263,19 @@ static int emit_fpu(Gen *g, u16 op)
     if ((op & 0xF0FF) == 0x405A)
     {
         ppc_stw(c, get(g, n), OFF_FPUL, R_CTX);
+        g->fpulReg = (int)n;
+        lds_float_early(g, n);
         return 1;
     }
     if ((op & 0xF0FF) == 0x005A)
     {
-        ppc_lwz(c, def(g, n), OFF_FPUL, R_CTX);
+        if (g->fpulReg >= 0)
+        {
+            u32 src = get(g, (u32)g->fpulReg);
+            if ((u32)g->fpulReg != n) ppc_mr(c, def(g, n), src);
+        }
+        else
+            ppc_lwz(c, def(g, n), OFF_FPUL, R_CTX);
         return 1;
     }
     if ((op >> 12) != 0xF || g->fp == FP_UNKNOWN || (g->fp & FPSCR_PR)) return 0;
@@ -3307,16 +3431,17 @@ static int emit_fpu(Gen *g, u16 op)
                 ppc_lfsx(c, d, 3, 4);
                 return 1;
             }
-            if ((g->prev & 0xF0FF) == 0x405A) ppc_extsw(c, 3, get(g, (g->prev >> 8) & 15));
+            if (g->fpulEarly == (int)g->index && g->index < g->nOps && !g->inSlot)
+            {
+                g->fpulEarly = -1;
+                return 1;
+            }
+            if (g->fpulReg >= 0) emit_int_to_float(g, d, get(g, (u32)g->fpulReg));
             else
             {
                 ppc_lwz(c, 3, OFF_FPUL, R_CTX);
-                ppc_extsw(c, 3, 3);
+                emit_int_to_float(g, d, 3);
             }
-            ppc_std(c, 3, OFF_TEMP64, R_CTX);
-            ppc_lfd(c, d, OFF_TEMP64, R_CTX);
-            ppc_fcfid(c, d, d);
-            ppc_frsp(c, d, d);
             return 1;
         }
         case 0x3:
@@ -3462,7 +3587,7 @@ static int emit_mmu_inline(Gen *g, u16 op)
     if (store)
     {
         g->wrote = 1;
-        fwd_clear(g);
+        fwd_clear_mem(g);
     }
     memset(&cs, 0, sizeof(cs));
     cs.at = br[0];
@@ -3577,7 +3702,7 @@ static int emit_native(Gen *g, u16 op)
         if (is_op(op, 0xF0FF, 0x0083) && g->info->mmu)
         {
             u32 br[1], notSq;
-            fwd_clear(g);
+            fwd_clear_mem(g);
             ppc_mr(c, 3, get(g, n));
             ppc_rlwinm(c, 4, 3, 6, 26, 31);
             ppc_cmplwi(c, 0, 4, 0x38);
@@ -3600,7 +3725,7 @@ static int emit_native(Gen *g, u16 op)
         if (is_op(op, 0xF0FF, 0x0083))
         {
             u32 notSq, notRam, done;
-            fwd_clear(g);
+            fwd_clear_mem(g);
             ppc_mr(c, 3, get(g, n));
             ppc_rlwinm(c, 4, 3, 6, 26, 31);
             ppc_cmplwi(c, 0, 4, 0x38);
@@ -3609,7 +3734,7 @@ static int emit_native(Gen *g, u16 op)
             done = ppc_b_fwd(c);
             ppc_patch_here(c, notSq);
             notRam = ram_check(g);
-            ppc_rlwinm(c, 4, 3, 0, 8, 26);
+            ppc_rlwinm(c, 4, 3, 0, 32 - g_ram_bits, 26);
             ppc_load_ptr(c, 5, OFF_JRAM, R_CTX);
             ppc_dcbt(c, 5, 4);
             ppc_patch_here(c, notRam);
@@ -4021,6 +4146,9 @@ static void next_op(Gen *g, u16 op)
     if (!is_op(op, 0xF00F, 0x3004) && !is_op(op, 0xF0FF, 0x4024)) g->srInR5 = 0;
     if (is_op(op, 0xF0FF, 0x405A) || is_op(op, 0xF0FF, 0x4056) || is_op(op, 0xF0FF, 0xF03D) || is_op(op, 0xF0FF, 0xF0BD))
         g->fpulFr = -1;
+    if (is_op(op, 0xF0FF, 0x405A) || is_op(op, 0xF0FF, 0x4056) || is_op(op, 0xF0FF, 0xF03D) || is_op(op, 0xF0FF, 0xF0BD) ||
+        is_op(op, 0xF0FF, 0xF01D))
+        g->fpulReg = -1;
 }
 
 int sh4_jit_is_fpu_op(u16 op)
@@ -4673,7 +4801,7 @@ static void ras_stub(Gen *g, u32 at, u32 ret, u32 mode)
     put_ptr_fixed(&t, 4, ppc_addr_of(c->buf + c->pos));
     site = c->buf + c->pos;
     ppc_put(c, ppc_b_word(site, site + 1));
-    if (!c->overflow) sh4_jit_add_link(site, site + 1, ret, ret, mode, 0);
+    if (!c->overflow) sh4_jit_add_link(site, site + 1, ret, ret, mode, 0, NULL);
     ppc_li32(c, 3, ret);
     ppc_li32(c, 7, mode);
     ppc_b_to(c, s_exitLookup[0]);
@@ -4851,6 +4979,10 @@ u32 sh4_jit_gen_block(PpcCode *c, u32 pc, const u32 *ops, u32 n, int endsWithBra
     memset(g.fr, RS_CLEAN, sizeof(g.fr));
     g.t = RS_CLEAN;
     g.fpulFr = -1;
+    g.fpulReg = -1;
+    g.fpulEarly = -1;
+    g.ops = ops;
+    g.nOps = n;
     for (i = 0; i < 16; i++)
     {
         if (info->initDirty & (1u << i)) g.reg[i] = RS_DIRTY;
@@ -4914,6 +5046,7 @@ u32 sh4_jit_gen_block(PpcCode *c, u32 pc, const u32 *ops, u32 n, int endsWithBra
         if (g.edgeCount) join_at(&g, i);
         if (g.unreach) continue;
         g.pc = pc + i * 2;
+        g.index = i;
         probe_op(&g, op);
         next_op(&g, op);
         mark_write(&g, op);

@@ -43,6 +43,8 @@ struct XVtx
 
 int g_xb_exact_depth;
 static int s_exactDepth;
+int g_xb_clip_margins;
+static u32 s_clipMarginRenders;
 static int s_testMode, s_testMax, s_testW, s_testH;
 static u32 *s_testOut;
 struct RawVtx { f32 x, y, d; };
@@ -167,6 +169,10 @@ struct RenderJob
     u32 passSorted;
 };
 static RenderJob s_job;
+int g_xb_pvr_queue2;
+static RenderJob s_next;
+static volatile LONG s_nextPending;
+static CRITICAL_SECTION s_queueLock;
 static HANDLE s_jobSem, s_jobDone;
 static volatile LONG s_jobBusy;
 static int s_async, s_owns = 1;
@@ -1160,9 +1166,57 @@ static void put_vertices(XVtx *o, const TaVertex *v, u32 n)
     if (k < n) put_vertex(&o[k], &v[k], &v[k]);
 }
 
+static u32 *s_listIdx[5], s_listN[5], s_listCap;
+
+static u32 *s_shKey;
+static u32 s_shCap, s_shMask, s_shCount;
+static int s_shareAll;
+
+static void shadow_share_build(void)
+{
+    u32 k, j, n = 0, cap;
+    for (k = 0; k < 5; k++)
+        for (j = 0; j < s_listN[k]; j++)
+            n += (s_scene.strips[s_listIdx[k][j]].pcw >> 7) & 1;
+    s_shCount = n;
+    s_shareAll = 0;
+    if (!n) return;
+    for (cap = 256; cap < 2 * n; cap <<= 1) {}
+    if (s_shCap < cap)
+    {
+        free(s_shKey);
+        s_shKey = (u32 *)malloc(cap * sizeof(u32));
+        s_shCap = s_shKey ? cap : 0;
+        if (!s_shKey)
+        {
+            s_shareAll = 1;
+            return;
+        }
+    }
+    s_shMask = cap - 1;
+    memset(s_shKey, 0, cap * sizeof(u32));
+    for (k = 0; k < 5; k++)
+        for (j = 0; j < s_listN[k]; j++)
+        {
+            const TaStrip *s = &s_scene.strips[s_listIdx[k][j]];
+            u32 h = s->key & s_shMask;
+            if (!((s->pcw >> 7) & 1) || !s->key) continue;
+            while (s_shKey[h] && s_shKey[h] != s->key) h = (h + 1) & s_shMask;
+            s_shKey[h] = s->key;
+        }
+}
+
+static int on_shadowed(const TaStrip *s)
+{
+    u32 h = s->key & s_shMask;
+    if (!s->key) return 0;
+    while (s_shKey[h] && s_shKey[h] != s->key) h = (h + 1) & s_shMask;
+    return s_shKey[h] != 0;
+}
+
 static int raw_ok(const TaStrip *s)
 {
-    if (s_modVols && ((s->pcw >> 7) & 1)) return 0;
+    if (s_modVols && (s_shareAll || (s->pcw >> 7) & 1 || (s_shCount && on_shadowed(s)))) return 0;
     return g_xb_raw_vertices && s_pullU == 0.0f && !s_exactDepth && !s_depthHuge && !s_volBuilding;
 }
 
@@ -1451,8 +1505,6 @@ static void sort_tri_keys(TriKey *keys, u32 n)
     }
     if (src != keys) memcpy(keys, src, n * sizeof(TriKey));
 }
-
-static u32 *s_listIdx[5], s_listN[5], s_listCap;
 
 static int list_index_build(void)
 {
@@ -2165,7 +2217,7 @@ static void render_frame(void)
     int w, h, outW, rtW, rtH, hscale;
     f32 scale, maxZ, wide, reveal;
     int wideRt, view43 = 0;
-    u32 addr = jreg(0x005F8060) & 0x7FFFFFu, stride = (jreg(0x005F804C) & 0x1FF) * 8;
+    u32 addr = jreg(0x005F8060) & (VRAM_SIZE - 1), stride = (jreg(0x005F804C) & 0x1FF) * 8;
     int rtt = (jreg(0x005F8060) >> 24) & 1;
     u64 t0;
     D3DVIEWPORT9 vp;
@@ -2316,6 +2368,7 @@ static void render_frame(void)
             s_dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
         }
         if (!list_index_build()) break;
+        if (s_modVols) shadow_share_build();
         draw_list(TA_LIST_OPAQUE);
         draw_list(TA_LIST_PUNCH);
         if (s_modVols) draw_mod_volumes(w, h);
@@ -2365,6 +2418,28 @@ static void render_frame(void)
         s_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
         s_scissor = ~0u;
         s_dev->Clear(2, side, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0), 1.0f, 0);
+    }
+    if (g_xb_clip_margins && !s_testMode && !rtt && (cx0 > 0 || cy0 > 0))
+    {
+        D3DRECT m[2];
+        DWORD n = 0;
+        if (cy0 > 0)
+        {
+            m[n].x1 = 0; m[n].y1 = 0; m[n].x2 = rtW;
+            m[n].y2 = (LONG)((f32)(cy0 < h ? cy0 : h) * (f32)rtH / (f32)h + 0.5f);
+            n++;
+        }
+        if (cx0 > 0)
+        {
+            f32 l = ((f32)(cx0 < w ? cx0 : w) * s_xScale - s_xOff + 1.0f) * 0.5f * (f32)rtW;
+            m[n].x1 = 0; m[n].y1 = 0; m[n].x2 = (LONG)(l + 0.5f); m[n].y2 = rtH;
+            n++;
+        }
+        s_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        s_scissor = ~0u;
+        s_dev->Clear(n, m, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0), 1.0f, 0);
+        if (!s_clipMarginRenders++)
+            LOG_INFO("[xenos] clipped margins shown black: %d lines above, %d pixels left", cy0, cx0);
     }
     if (rtt)
         rtt_finish(addr, rtW, rtH, stride);
@@ -2422,7 +2497,7 @@ static void render_frame(void)
         }
         else
             s_dev->Resolve(D3DRESOLVE_RENDERTARGET0, &src, slot->tex, NULL, 0, 0, NULL, 0.0f, 0, NULL);
-        slot->vramOff = (addr & 0x3FFFFCu) << 1;
+        slot->vramOff = ((addr & 0x3FFFFCu) << 1) | (addr & 0x800000u);
         slot->vramBytes = stride * frame_lines(h) * 2 + 8;
         slot->stamp = vram_cache_stamp();
         slot->taW = w;
@@ -2669,7 +2744,7 @@ static void fb_note(void)
     int w, h, i;
     u32 sof = jreg(0x005F8060);
     if (!g_xb_fb_readback || ((sof >> 24) & 1) || !frame_size(&w, &h, &p.outW, &p.hscale)) return;
-    p.addr = sof & 0x7FFFFFu;
+    p.addr = sof & (VRAM_SIZE - 1);
     p.ctrl = jreg(0x005F8048);
     p.stride = (jreg(0x005F804C) & 0x1FF) * 8;
     p.lines = frame_lines(h);
@@ -2740,8 +2815,8 @@ static int fb_read_back(const FbPending *p, u32 y0, u32 y1, u64 t0)
             if (s_frames[i].tex && s_frames[i].vramBytes && !(s_frames[i].addr & FRAME_RTT) &&
                 !vram_written_since(s_frames[i].vramOff, s_frames[i].vramBytes, s_frames[i].stamp))
                 clean |= 1u << i;
-        first = ((p->addr + y0 * p->stride) & 0x3FFFFCu) << 1;
-        last = (((p->addr + y1 * p->stride) & 0x3FFFFCu) << 1) + 7;
+        first = (((p->addr + y0 * p->stride) & 0x3FFFFCu) << 1) | ((p->addr + y0 * p->stride) & 0x800000u);
+        last = ((((p->addr + y1 * p->stride) & 0x3FFFFCu) << 1) | ((p->addr + y1 * p->stride) & 0x800000u)) + 7;
         for (page = first & ~0xFFFu; page <= last && page < VRAM_SIZE; page += 0x1000) vram_mark(page);
         stamp = vram_cache_stamp();
         for (i = 0; i < FRAME_SLOTS; i++)
@@ -2818,26 +2893,43 @@ static void fb_read_rest(u32 addr)
     }
 }
 
-static void render_submit(void)
+static void job_fill(RenderJob *j)
 {
     u32 words, i;
-    const u32 *data;
-    if (s_async) wait_job();
-    data = pvr_ta_data(&words);
-    memcpy(s_job.ta, data, words * 4);
-    s_job.words = words;
-    pvr_regs_copy(s_job.regs);
-    fb_note();
-    ta_region_rect(s_job.regs, &s_job.region[0], &s_job.region[1], &s_job.region[2], &s_job.region[3]);
-    s_job.passSorted = 0;
+    const u32 *data = pvr_ta_data(&words);
+    memcpy(j->ta, data, words * 4);
+    j->words = words;
+    pvr_regs_copy(j->regs);
+    ta_region_rect(j->regs, &j->region[0], &j->region[1], &j->region[2], &j->region[3]);
+    j->passSorted = 0;
     for (i = 0; i < 32; i++)
-        if (ta_region_pass_sorted(s_job.regs, i)) s_job.passSorted |= 1u << i;
+        if (ta_region_pass_sorted(j->regs, i)) j->passSorted |= 1u << i;
+    j->palGen = g_pvr_palette_gen;
+}
+
+static void render_submit(void)
+{
+    if (s_async && g_xb_pvr_queue2 && s_next.ta && !g_xb_fb_readback && !s_dumpPath[0] && !s_testMode)
+    {
+        int queued = 0;
+        EnterCriticalSection(&s_queueLock);
+        if (s_jobBusy && !s_nextPending)
+        {
+            job_fill(&s_next);
+            s_nextPending = 1;
+            queued = 1;
+        }
+        LeaveCriticalSection(&s_queueLock);
+        if (queued) return;
+    }
+    if (s_async) wait_job();
+    job_fill(&s_job);
+    fb_note();
     if (s_dumpPath[0])
     {
-        scene_dump(s_job.ta, words, s_job.regs);
+        scene_dump(s_job.ta, s_job.words, s_job.regs);
         s_dumpPath[0] = 0;
     }
-    s_job.palGen = g_pvr_palette_gen;
     if (!s_async)
     {
         render_frame();
@@ -2859,10 +2951,25 @@ static DWORD WINAPI render_thread(LPVOID)
     {
         WaitForSingleObject(s_jobSem, INFINITE);
         s_dev->AcquireThreadOwnership();
-        render_frame();
-        s_dev->ReleaseThreadOwnership();
-        __lwsync();
-        s_jobBusy = 0;
+        for (;;)
+        {
+            render_frame();
+            EnterCriticalSection(&s_queueLock);
+            if (s_nextPending)
+            {
+                RenderJob t = s_job;
+                s_job = s_next;
+                s_next = t;
+                s_nextPending = 0;
+                LeaveCriticalSection(&s_queueLock);
+                continue;
+            }
+            s_dev->ReleaseThreadOwnership();
+            __lwsync();
+            s_jobBusy = 0;
+            LeaveCriticalSection(&s_queueLock);
+            break;
+        }
         SetEvent(s_jobDone);
     }
 }
@@ -2894,7 +3001,7 @@ static const FrameSlot *s_shown;
 
 IDirect3DTexture9 *xb_pvr_display(void)
 {
-    u32 addr = pvr_reg(0x005F8050) & 0x7FFFFFu, i;
+    u32 addr = pvr_reg(0x005F8050) & (VRAM_SIZE - 1), i;
     if (!s_dev || !(pvr_reg(0x005F8044) & 1)) return NULL;
     xb_pvr_sync();
     for (i = 0; i < FRAME_SLOTS; i++)
@@ -3022,6 +3129,8 @@ int xb_pvr_init(IDirect3DDevice9 *dev)
     }
     ta_scene_init(&s_scene);
     s_job.ta = (u32 *)malloc(4u << 20);
+    if (!s_next.ta) s_next.ta = (u32 *)malloc(4u << 20);
+    InitializeCriticalSection(&s_queueLock);
     s_jobSem = CreateSemaphore(NULL, 0, 16, NULL);
     s_jobDone = CreateEvent(NULL, FALSE, FALSE, NULL);
     if (s_job.ta && s_jobSem && s_jobDone)

@@ -36,7 +36,7 @@ const u32 *pvr_ta_data(u32 *words);
 
 static __inline u32 vram_offset64(u32 off32)
 {
-    return ((off32 & 0x003FFFFCu) << 1) | ((off32 & 0x00400000u) >> 20) | (off32 & 3u);
+    return ((off32 & 0x003FFFFCu) << 1) | ((off32 & 0x00400000u) >> 20) | (off32 & 0x00800003u);
 }
 
 u32 pvr_reg(u32 addr);

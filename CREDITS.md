@@ -24,6 +24,14 @@ Code from other projects:
   (rejected by the Xbox 360 SDK's compiler).
 - **CHD**: MAME's "Compressed Hunks of Data" format (Aaron Giles, BSD-3). HarissaDC's reader
   (`src/disc/chd.cpp`, FLAC decoder and CD ECC included) is its own code.
+- **NAOMI**: set facts (chip names, CRCs, sizes, offsets, keys) come from MAME's -listxml and
+  its `naomi.cpp` driver, read by `tools/build_naomi_table.py`; the cartridge board, X76F100 and
+  93C46 behaviour was studied in MAME's naomibd, naomim2, x76f100 and eepromser (BSD-3) and its
+  debugger. The cartridge protection follows the descriptions in MAME's 315-5881_crypt, naomim1
+  and naomim4 (BSD-3; Andreas Naive, Olivier Galibert, David Haywood): the 315-5881's S-boxes,
+  key scheduling and decompression trees are in `third_party/mame-naomi/sega_315_5881_tables.h`
+  under their BSD-3 notice; the M4 cipher's S-boxes and the flash CFI table (the S29GL512N
+  datasheet's) are facts in `src/hw/naomi_m1m4.cpp`. HarissaDC's code is its own.
 - **Box art**: the Redump list of Dreamcast discs from libretro-database
   (https://github.com/libretro/libretro-database) and pictures from libretro-thumbnails
   (https://thumbnails.libretro.com), downloaded by the console, never included.
@@ -45,6 +53,12 @@ Code from other projects:
   own.
 - **Inter** (interface font, as an atlas) — The Inter Project Authors, SIL Open Font License 1.1
   (`third_party/inter/OFL.txt`).
+- **System font of the built-in BIOS**: built by `tools/build_bios_font.py` from X.Org's bitmap
+  fonts Sony Fixed 12x24 and 8x16 (Copyright 1989 by Sony Corp., permissive notice in
+  `third_party/bios-font/COPYING.sony`) and JIS Fixed 24x24 ("from JIS X 9052-1983, by
+  permission to use"); Sega's font is not included. The table's layout was studied in Flycast's
+  `fonts/biosfont.cpp` (flyinghead), which builds its own from fonts of the same families; the
+  tool, the extra katakana and the drawn Dreamcast symbols are HarissaDC's own.
 - **Noto Sans Arabic** (Arabic glyphs of the atlas) — The Noto Project Authors, SIL Open Font
   License 1.1 (`third_party/noto-arabic/OFL.txt`).
 - The sharpening filter follows the idea of AMD FidelityFX CAS (MIT) and the CRT effects Timothy

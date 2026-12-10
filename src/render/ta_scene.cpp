@@ -20,14 +20,14 @@
 
 static u32 vram32_read32(u32 off32)
 {
-    return buf_r32(g_vram, vram_offset64(off32 & 0x007FFFFCu));
+    return buf_r32(g_vram, vram_offset64(off32 & (VRAM_SIZE - 4)));
 }
 
 static u32 reg_of(const u32 *regs, u32 addr);
 
 void ta_region_rect(const u32 *regs, int *x0, int *y0, int *x1, int *y1)
 {
-    u32 base = reg_of(regs, 0x005F802C) & 0x007FFFFCu, glob = reg_of(regs, 0x005F813C);
+    u32 base = reg_of(regs, 0x005F802C) & (VRAM_SIZE - 4), glob = reg_of(regs, 0x005F813C);
     int type1 = !((reg_of(regs, 0x005F807C) >> 21) & 1), i, n;
     u32 size = type1 ? 20u : 24u, addr = base, t;
     int gw = (int)((glob & 0x3F) + 1) * 32, gh = (int)(((glob >> 16) & 0xF) + 1) * 32;
@@ -69,7 +69,7 @@ void ta_region_rect(const u32 *regs, int *x0, int *y0, int *x1, int *y1)
 
 u32 ta_region_pass_word(const u32 *regs, u32 pass)
 {
-    u32 base = reg_of(regs, 0x005F802C) & 0x007FFFFCu;
+    u32 base = reg_of(regs, 0x005F802C) & (VRAM_SIZE - 4);
     int type1 = !((reg_of(regs, 0x005F807C) >> 21) & 1), i, empty = 1;
     u32 size = type1 ? 20u : 24u, addr = base;
     for (i = type1 ? 4 : 5; i > 0; i--)
@@ -243,6 +243,14 @@ static EMU_INLINE TaVertex *add_vertex(TaScene *s)
     return &s->verts[s->vertCount++];
 }
 
+static EMU_INLINE u32 strip_key(const TaVertex *v)
+{
+    u32 h = *(const u32 *)&v->x * 0x9E3779B1u;
+    h = (h ^ (h >> 15) ^ *(const u32 *)&v->y) * 0x85EBCA77u;
+    h = (h ^ (h >> 13) ^ *(const u32 *)&v->z) * 0xC2B2AE3Du;
+    return (h ^ (h >> 16)) | 1u;
+}
+
 static TaStrip *add_strip(TaScene *s)
 {
     if (s->stripCount == s->stripCap)
@@ -255,6 +263,7 @@ static TaStrip *add_strip(TaScene *s)
     }
     s->strips[s->stripCount].clip = 0;
     s->strips[s->stripCount].uvIn = TA_UV_UNKNOWN;
+    s->strips[s->stripCount].key = 0;
     return &s->strips[s->stripCount++];
 }
 
@@ -793,6 +802,7 @@ void ta_scene_decode(TaScene *s, const u32 *data, u32 words, const u32 *regs)
                 if (!v) return;
                 u32 in = decode_vertex(v, p, &h);
                 note_z(s, v->z);
+                if (!strip->count) strip->key = strip_key(v);
                 strip->count++;
                 strip->uvIn &= in;
             }

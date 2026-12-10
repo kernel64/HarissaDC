@@ -18,6 +18,7 @@ struct ArtGame
     char title[129];
     char areas[9];
     char file[64];
+    int naomi;
 };
 
 struct ArtResult

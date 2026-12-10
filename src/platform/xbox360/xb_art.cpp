@@ -48,15 +48,20 @@ static ArtSource s_srcAw[] = {
     { "thumbnails.libretro.com", "/Atomiswave/Named_Boxarts/", "Metal Slug 6", 0, 0 },
     { "raw.githubusercontent.com", "/libretro-thumbnails/Atomiswave/master/Named_Boxarts/", "Metal Slug 6", 0, 0 },
 };
+static ArtSource s_srcNaomi[] = {
+    { "raw.githubusercontent.com", "/libretro-thumbnails/Sega_-_Naomi/main/Named_Boxarts/", "Slashout (GDS-0004)", 0, 0 },
+};
 #define ART_SRC_RETRY_MS (10u * 60u * 1000u)
 
 struct ThumbIndex
 {
     const char *repo;
+    const char *branch;
     std::vector<std::string> names;
     int tried;
 };
-static ThumbIndex s_thumbsDc = { "Sega_-_Dreamcast" }, s_thumbsAw = { "Atomiswave" };
+static ThumbIndex s_thumbsDc = { "Sega_-_Dreamcast", "master" }, s_thumbsAw = { "Atomiswave", "master" },
+                  s_thumbsNaomi = { "Sega_-_Naomi", "main" };
 
 struct DbEntry
 {
@@ -495,7 +500,7 @@ static int thumbs_ready(ThumbIndex *ix)
     }
     if (ix->tried || !s_netAllowed) return 0;
     ix->tried = 1;
-    _snprintf(api, sizeof(api) - 1, "/repos/libretro-thumbnails/%s/git/trees/master?recursive=1", ix->repo);
+    _snprintf(api, sizeof(api) - 1, "/repos/libretro-thumbnails/%s/git/trees/%s?recursive=1", ix->repo, ix->branch);
     api[sizeof(api) - 1] = 0;
     {
         int st = NetGet("api.github.com", api, 1, &data, &len, ART_MAX_DB, NULL, 0);
@@ -555,15 +560,15 @@ static void near_names(const std::string &redump, std::vector<std::string> &name
     }
 }
 
-static void atomiswave_names(const ArtGame *g, std::vector<std::string> &names)
+static void title_names(const ThumbIndex *ix, const ArtGame *g, std::vector<std::string> &names)
 {
-    std::string title = alnum_upper(g->title, strlen(g->title)), file = g->file;
+    std::string title = g->naomi ? name_title(g->title) : alnum_upper(g->title, strlen(g->title)), file = g->file;
     size_t i, dot = file.rfind('.');
     if (dot != std::string::npos) file.resize(dot);
     file = name_title(file);
-    for (i = 0; i < s_thumbsAw.names.size(); i++)
+    for (i = 0; i < ix->names.size(); i++)
     {
-        const std::string &n = s_thumbsAw.names[i];
+        const std::string &n = ix->names[i];
         std::string t = name_title(n);
         if (t.size() < 4 || (t != title && t != file)) continue;
         if (n.find(" (") == std::string::npos) names.insert(names.begin(), n);
@@ -604,11 +609,19 @@ static int download_missing(const ArtGame *g, int bulk)
         set_busy("");
         return s_dbTried ? 0 : -1;
     }
-    nc = db_find(g, cands, ART_NAMES);
+    nc = g->naomi ? 0 : db_find(g, cands, ART_NAMES);
     if (!nc)
     {
-        if (thumbs_ready(&s_thumbsAw)) atomiswave_names(g, names);
-        r = names.empty() ? 0 : fetch_cover(s_srcAw, sizeof(s_srcAw) / sizeof(s_srcAw[0]), names, png);
+        if (g->naomi == 1)
+        {
+            if (thumbs_ready(&s_thumbsNaomi)) title_names(&s_thumbsNaomi, g, names);
+            r = names.empty() ? 0 : fetch_cover(s_srcNaomi, sizeof(s_srcNaomi) / sizeof(s_srcNaomi[0]), names, png);
+        }
+        else
+        {
+            if (thumbs_ready(&s_thumbsAw)) title_names(&s_thumbsAw, g, names);
+            r = names.empty() ? 0 : fetch_cover(s_srcAw, sizeof(s_srcAw) / sizeof(s_srcAw[0]), names, png);
+        }
         if (r < 0)
         {
             set_busy("");

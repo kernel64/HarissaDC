@@ -6,11 +6,20 @@
 
 #include "../core/types.h"
 
-#define RAM_SIZE   (16u << 20)
-#define VRAM_SIZE  (8u << 20)
-#define ARAM_SIZE  (2u << 20)
+enum { MACHINE_DREAMCAST = 0, MACHINE_NAOMI = 1, MACHINE_ATOMISWAVE = 2 };
+extern int g_machine;
+extern u32 g_ram_size, g_vram_size, g_aram_size;
+extern u32 g_ram_bits, g_vram_bits, g_aram_bits;
+#define RAM_SIZE   g_ram_size
+#define VRAM_SIZE  g_vram_size
+#define ARAM_SIZE  g_aram_size
+#define RAM_SIZE_MAX  (32u << 20)
+#define VRAM_SIZE_MAX (16u << 20)
+#define ARAM_SIZE_MAX (8u << 20)
 #define BIOS_SIZE  (2u << 20)
 #define FLASH_SIZE (128u << 10)
+int mem_set_machine(int machine);
+const char *mem_machine_name(int machine);
 
 #if EMU_HOST_BIG_ENDIAN
 #define MEM_SWZ8 3
@@ -45,6 +54,7 @@ extern u8 *g_mem_code_pages;
 extern void (*g_mem_code_written)(u32 ramOffset);
 
 #define VRAM_PAGES (VRAM_SIZE >> 12)
+#define VRAM_PAGES_MAX (VRAM_SIZE_MAX >> 12)
 struct EMU_CACHE_ALIGNED SoundTouched
 {
     volatile int value;
@@ -53,7 +63,7 @@ struct EMU_CACHE_ALIGNED SoundTouched
 extern SoundTouched g_soundTouched;
 #define g_sound_touched (g_soundTouched.value)
 extern u32 g_vram_gen;
-extern u32 g_vram_page_gen[VRAM_PAGES];
+extern u32 g_vram_page_gen[VRAM_PAGES_MAX];
 static __inline void vram_mark(u32 off64) { g_vram_page_gen[(off64 & (VRAM_SIZE - 1)) >> 12] = g_vram_gen; }
 static __inline u32 vram_cache_stamp(void) { return g_vram_gen++; }
 int vram_written_since(u32 off64, u32 bytes, u32 stamp);
@@ -63,12 +73,16 @@ extern u32 *g_mem_reads, *g_mem_writes;
 
 extern u32 g_mem_watch, g_mem_watch_lo, g_mem_watch_hi, g_mem_watch_bad;
 
+void *mem_big_alloc(u32 size);
+void mem_big_free(void *p, u32 size);
+
 int mem_init(void);
 void mem_shutdown(void);
 void mem_reset(void);
 
 void mem_map_direct(u32 start, u32 end, u8 *base, u32 mask, int readOnly);
 void mem_map_handler(u32 start, u32 end, MemReadFn read, MemWriteFn write);
+void mem_map_rom_write(u32 start, u32 end, MemWriteFn write);
 void mem_map_p4(MemReadFn read, MemWriteFn write);
 
 extern void (*g_mem_io_hook)(u32 addr, u32 value, int size, int write);

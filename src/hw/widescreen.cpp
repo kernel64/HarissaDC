@@ -58,9 +58,12 @@ static int same_spaced(const char *a, const char *b)
 
 const WidePatch *wide_patch_find_arcade(const char *name, const char *romSet)
 {
+    static const char *const excluded[] = { "Dolphin Blue", "METAL SLUG 6" };
     u32 i;
     const WidePatch *any = NULL;
     if (!name) return NULL;
+    for (i = 0; i < sizeof(excluded) / sizeof(excluded[0]); i++)
+        if (same_spaced(excluded[i], name)) return NULL;
     for (i = 0; i < ARCADE_COUNT; i++)
     {
         const WidePatch *p = &s_arcade[i];

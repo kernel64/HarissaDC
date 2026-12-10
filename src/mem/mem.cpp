@@ -22,7 +22,11 @@ void (*g_mem_code_written)(u32 ramOffset);
 
 SoundTouched g_soundTouched;
 u32 g_vram_gen = 1;
-u32 g_vram_page_gen[VRAM_PAGES];
+u32 g_vram_page_gen[VRAM_PAGES_MAX];
+
+int g_machine = MACHINE_DREAMCAST;
+u32 g_ram_size = 16u << 20, g_vram_size = 8u << 20, g_aram_size = 2u << 20;
+u32 g_ram_bits = 24, g_vram_bits = 23, g_aram_bits = 21;
 
 u32 *g_mem_reads, *g_mem_writes;
 u32 g_mem_watch, g_mem_watch_lo, g_mem_watch_hi, g_mem_watch_bad;
@@ -173,6 +177,25 @@ u8 *mem_window_ocram(int commit)
 #endif
 }
 
+static int window_ram_resize(u32 from, u32 to)
+{
+    u8 *r = g_mem_window + MEM_WINDOW_RAM;
+#if defined(_XBOX)
+    if (to > from && !VirtualAlloc(r + from, to - from, MEM_COMMIT, PAGE_READWRITE)) return -1;
+    if (to < from) VirtualFree(r + to, from - to, MEM_DECOMMIT);
+#elif defined(__linux__)
+    if (to > from && mprotect(r + from, to - from, PROT_READ | PROT_WRITE) != 0) return -1;
+    if (to < from) mprotect(r + to, from - to, PROT_NONE);
+#else
+    (void)r;
+    (void)from;
+    (void)to;
+    return -1;
+#endif
+    memset(r, 0, to);
+    return 0;
+}
+
 static void window_release(void)
 {
 #if defined(_XBOX)
@@ -181,6 +204,28 @@ static void window_release(void)
     munmap(g_mem_window, MEM_WINDOW_SIZE);
 #endif
     g_mem_window = NULL;
+}
+
+void *mem_big_alloc(u32 size)
+{
+#if defined(_XBOX)
+    void *p = VirtualAlloc(NULL, (size + 0xFFFFu) & ~0xFFFFu, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+    if (p) memset(p, 0, size);
+    return p;
+#else
+    return calloc(size, 1);
+#endif
+}
+
+void mem_big_free(void *p, u32 size)
+{
+    (void)size;
+    if (!p) return;
+#if defined(_XBOX)
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    free(p);
+#endif
 }
 
 static void *alloc_block(u32 size)
@@ -198,11 +243,11 @@ int mem_init(void)
         g_ram = window_ram();
         if (!g_ram) g_ram = (u8 *)alloc_block(RAM_SIZE);
         LOG_INFO("[mem] RAM at %p%s", (void *)g_ram, g_mem_window ? " (fastmem window)" : "");
-        g_vram = (u8 *)alloc_block(VRAM_SIZE);
-        g_aram = (u8 *)alloc_block(ARAM_SIZE);
-        g_bios = (u8 *)alloc_block(BIOS_SIZE);
-        g_flash = (u8 *)alloc_block(FLASH_SIZE);
     }
+    if (!g_vram) g_vram = (u8 *)alloc_block(VRAM_SIZE);
+    if (!g_aram) g_aram = (u8 *)alloc_block(ARAM_SIZE);
+    if (!g_bios) g_bios = (u8 *)alloc_block(BIOS_SIZE);
+    if (!g_flash) g_flash = (u8 *)alloc_block(FLASH_SIZE);
     if (!g_ram || !g_vram || !g_aram || !g_bios || !g_flash)
     {
         LOG_ERROR("[mem] out of memory");
@@ -220,6 +265,47 @@ int mem_init(void)
     s_p4Write = unmapped_write;
     s_unmappedLogs = 0;
     return 0;
+}
+
+const char *mem_machine_name(int machine)
+{
+    return machine == MACHINE_NAOMI ? "NAOMI" : machine == MACHINE_ATOMISWAVE ? "Atomiswave" : "Dreamcast";
+}
+
+int mem_set_machine(int machine)
+{
+    u32 ramBits = machine == MACHINE_NAOMI ? 25u : 24u;
+    u32 vramBits = machine == MACHINE_NAOMI ? 24u : 23u;
+    u32 aramBits = machine == MACHINE_NAOMI ? 23u : 21u;
+    int changed = ramBits != g_ram_bits || vramBits != g_vram_bits || aramBits != g_aram_bits;
+    if (ramBits != g_ram_bits && g_ram)
+    {
+        if (!g_mem_window || window_ram_resize(g_ram_size, 1u << ramBits) != 0)
+        {
+            if (g_mem_window) window_release();
+            else free(g_ram);
+            g_ram = NULL;
+        }
+    }
+    if (vramBits != g_vram_bits)
+    {
+        free(g_vram);
+        g_vram = NULL;
+    }
+    if (aramBits != g_aram_bits)
+    {
+        free(g_aram);
+        g_aram = NULL;
+    }
+    g_machine = machine;
+    g_ram_bits = ramBits;
+    g_vram_bits = vramBits;
+    g_aram_bits = aramBits;
+    g_ram_size = 1u << ramBits;
+    g_vram_size = 1u << vramBits;
+    g_aram_size = 1u << aramBits;
+    if (changed) LOG_INFO("[mem] machine %s: RAM %u MB, VRAM %u MB, sound RAM %u MB", mem_machine_name(machine), g_ram_size >> 20, g_vram_size >> 20, g_aram_size >> 20);
+    return changed;
 }
 
 void mem_shutdown(void)
@@ -251,6 +337,13 @@ void mem_map_direct(u32 start, u32 end, u8 *base, u32 mask, int readOnly)
         s_slots[s].read = unmapped_read;
         s_slots[s].write = unmapped_write;
     }
+}
+
+void mem_map_rom_write(u32 start, u32 end, MemWriteFn write)
+{
+    u32 s;
+    for (s = start >> 20; s < (end >> 20) && s < SLOT_COUNT; s++)
+        if (s_slots[s].base && s_slots[s].readOnly) s_slots[s].write = write;
 }
 
 void mem_map_handler(u32 start, u32 end, MemReadFn read, MemWriteFn write)
@@ -323,7 +416,13 @@ void mem_write8(u32 addr, u8 value)
     WATCH(addr);
     if (addr >= 0xE0000000u) { IO_W(1); s_p4Write(addr, value, 1); return; }
     s = slot_of(addr);
-    if (s->base) { if (!s->readOnly) buf_w8(s->base, addr & s->mask, value); CODE_CHECK(s, addr); return; }
+    if (s->base)
+    {
+        if (!s->readOnly) buf_w8(s->base, addr & s->mask, value);
+        else if (s->write != unmapped_write) s->write(addr, value, 1);
+        CODE_CHECK(s, addr);
+        return;
+    }
     IO_W(1);
     s->write(addr, value, 1);
 }
@@ -336,7 +435,13 @@ void mem_write16(u32 addr, u16 value)
     WATCH(addr);
     if (addr >= 0xE0000000u) { IO_W(2); s_p4Write(addr, value, 2); return; }
     s = slot_of(addr);
-    if (s->base) { if (!s->readOnly) buf_w16(s->base, addr & s->mask, value); CODE_CHECK(s, addr); return; }
+    if (s->base)
+    {
+        if (!s->readOnly) buf_w16(s->base, addr & s->mask, value);
+        else if (s->write != unmapped_write) s->write(addr, value, 2);
+        CODE_CHECK(s, addr);
+        return;
+    }
     IO_W(2);
     s->write(addr, value, 2);
 }
@@ -349,7 +454,13 @@ void mem_write32(u32 addr, u32 value)
     WATCH(addr);
     if (addr >= 0xE0000000u) { IO_W(4); s_p4Write(addr, value, 4); return; }
     s = slot_of(addr);
-    if (s->base) { if (!s->readOnly) buf_w32(s->base, addr & s->mask, value); CODE_CHECK(s, addr); return; }
+    if (s->base)
+    {
+        if (!s->readOnly) buf_w32(s->base, addr & s->mask, value);
+        else if (s->write != unmapped_write) s->write(addr, value, 4);
+        CODE_CHECK(s, addr);
+        return;
+    }
     IO_W(4);
     s->write(addr, value, 4);
 }

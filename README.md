@@ -1,6 +1,6 @@
 # HarissaDC
 
-A Dreamcast emulator for the Xbox 360 (RGH / JTAG consoles).
+A Dreamcast, NAOMI and Atomiswave emulator for the Xbox 360 (RGH / JTAG consoles).
 
 HarissaDC is in **early development**; its builds are shared to get feedback from the community.
 Many games work, some have graphical glitches or slow scenes, and some do not start
@@ -16,7 +16,7 @@ Get the latest build from the [Releases](https://github.com/kernel64/HarissaDC/r
 - An Xbox 360 that runs unsigned code (RGH or JTAG) with a homebrew launcher
   (Aurora, FreeStyle Dash, XeXMenu...).
 - Your own Dreamcast games, dumped from your discs.
-- No Dreamcast BIOS is needed: HarissaDC has its own.
+- No Dreamcast, NAOMI or Atomiswave BIOS is needed: HarissaDC has its own.
 
 ## Installation
 
@@ -40,6 +40,27 @@ On the first start, choose your language. The game list then shows your games.
 | `.iso` | A data track only. |
 | `.cdi` | DiscJuggler images. |
 | `.7z`, `.zip` | One game per archive; extracted once into `cache\` on the first start. |
+| NAOMI / Atomiswave `.zip` | Arcade games: see **Arcade games** below. |
+
+### Arcade games (NAOMI, Atomiswave)
+
+- **ROM sets**: put the set's zip in `games`, named as MAME names it (`slasho.zip`,
+  `kofxi.zip`...); a clone needs its parent's zip beside it. HarissaDC knows the NAOMI
+  sets of MAME 0.289 and the 34 Atomiswave sets, encrypted cartridges included.
+- **Decrypted dumps**: a `.bin` or `.dat` (with or without its `.lst`) in a zip or 7z.
+- **GD-ROM games** (NAOMI GD-ROM): the set's zip, and its disc (`.chd`, `.gdi` or `.cue`)
+  beside it or in a folder named after the set.
+- On the first start, the game's cartridge is built into `cache\naomi` (about 40 seconds
+  for Slash Out; large games take several hundred MB there).
+- No BIOS is needed. Sega's NAOMI BIOS (`naomi.zip`) and Sammy's Atomiswave BIOS
+  (`awbios.zip`) are optional, in the `bios` folder.
+- The game list needs `naomi\naomi.dat` (in the release zip) beside `default.xex`.
+- **Free play** is on; add `freeplay=0` to `harissadc.ini` to play with coins.
+- **Controls**: L3 inserts a coin, R3 is Service, BACK + R3 is Test (the arcade settings
+  menu); the emulator menu has the same three. Each game gets its own layout: wheels and
+  pedals on the left stick and the triggers, six buttons as X Y RB / A B RT, light guns
+  (the left stick aims, A or RT fires, B fires off the screen), four players for Power
+  Stone 2. On the Atomiswave, X is button C, Y button D and RB button E.
 
 ### Games on several discs
 
@@ -205,10 +226,10 @@ the new `default.xex` into them.
 | Folder / file | Contents |
 |---|---|
 | `config\` | Settings (all games, and per game), RetroAchievements login token |
-| `saves\` | Save states, and the memory cards (VMU) in `saves\vmu\` (one per game) |
+| `saves\` | Save states, the memory cards (VMU) in `saves\vmu\` (one per game), the arcade games' settings and backups in `saves\naomi\` |
 | `cheats\` | The cheat database, and your own cheat files |
 | `art\` | Box art cache |
-| `cache\` | Games extracted from `.7z` archives |
+| `cache\` | Games extracted from `.7z` archives, arcade cartridges (`cache\naomi\`) |
 | `harissadc.log` | Log of the last session (attach it to bug reports) |
 
 ## Compatibility
@@ -226,6 +247,8 @@ the new `default.xex` into them.
   game itself is fine.
 - Loading from `.chd` is slower than from `.gdi` / `.cue`.
 - Vibration strength is an approximation of the Dreamcast pack.
+- Arcade games that need a network server (Dragon Treasure 3...) stop and wait for it;
+  the trackball games (Bass Fishing Challenge, Wai Wai Drive) have no trackball yet.
 
 ## Reporting problems
 

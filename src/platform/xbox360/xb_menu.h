@@ -53,6 +53,9 @@ const char *xb_cache_dir(void);
 #define XB_CACHE_DIR xb_cache_dir()
 int ArchivePrepare(IDirect3DDevice9 *dev, const char *path, char *image, int imageSize, char *error, int errorSize,
                    UiBackgroundFn background, void *user);
+struct NaomiDefaults;
+int NaomiPrepare(IDirect3DDevice9 *dev, int index, const char *zipPath, const char *biosDir, char *image, int imageSize,
+                 NaomiDefaults *defaults, char *error, int errorSize);
 
 struct DiscInfo;
 int XbGameIdentity(const char *path, DiscInfo *info);

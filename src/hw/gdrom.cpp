@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Mohamed Aymen
 // SPDX-License-Identifier: GPL-2.0-only
 #include "gdrom.h"
+#include "naomi.h"
+#include "atomiswave.h"
 
 #include <string.h>
 
@@ -612,6 +614,14 @@ void gdrom_write(u32 addr, u32 value, int size)
 void gdrom_dma_start(void)
 {
     u32 dst = holly_reg(SB_GDSTAR) & 0x1FFFFFE0u, len = holly_reg(SB_GDLEN), done = 0;
+    if (g_machine == MACHINE_NAOMI || g_machine == MACHINE_ATOMISWAVE)
+    {
+        done = g_machine == MACHINE_NAOMI ? naomi_cart_dma(dst, len) : aw_cart_dma(dst, len);
+        holly_set_reg(SB_GDSTARD, dst + done);
+        holly_set_reg(SB_GDLEND, done);
+        sched_after(s_evDma, 2000 + done / 8);
+        return;
+    }
     if (s_phase == PH_PACKET || (s_phase == PH_IDLE && (s_status & ST_BSY)))
     {
         s_dmaArmed = 1;

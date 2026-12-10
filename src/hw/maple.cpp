@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "holly.h"
+#include "mie_jvs.h"
 #include "pvr.h"
 #include "../core/log.h"
 #include "../core/sched.h"
@@ -507,11 +508,61 @@ static int keyboard_command(int port, u32 frame, u32 dataAddr, u32 recv)
     return 1;
 }
 
+static int aw_pad_command(int port, u32 frame, u32 dataAddr, u32 recv)
+{
+    const MaplePad *pad = &s_pads[port];
+    u32 cmd = frame & 0xFF, to = (frame >> 8) & 0xFF, from = (frame >> 16) & 0xFF;
+    u32 self = (u32)(port << 6) | 0x20, d;
+    if (!pad->connected || (to & 0x20) == 0) return 0;
+    switch (cmd)
+    {
+    case MAPLE_CMD_DEVICE_REQUEST:
+    case MAPLE_CMD_ALL_STATUS:
+        d = response(recv, cmd == 1 ? MAPLE_RESP_DEVICE_INFO : MAPLE_RESP_ALL_STATUS, from, self, 28);
+        if (pad->gun)
+        {
+            gun_info(d);
+            return 1;
+        }
+        controller_info(d);
+        mem_write32(d + 4, 0xFF663F00u);
+        return 1;
+    case MAPLE_CMD_RESET:
+    case MAPLE_CMD_SHUTDOWN:
+        response(recv, MAPLE_RESP_ACK, from, self, 0);
+        return 1;
+    case MAPLE_CMD_GET_CONDITION:
+        if (mem_read32(dataAddr) != MAPLE_FUNC_CONTROLLER)
+        {
+            response(recv, MAPLE_RESP_UNKNOWN_CMD, from, self, 0);
+            return 1;
+        }
+        d = response(recv, MAPLE_RESP_DATA, from, self, 3);
+        mem_write32(d, MAPLE_FUNC_CONTROLLER);
+        if (pad->gun)
+        {
+            mem_write32(d + 4, (u32)(u16)~(pad->buttons & DC_BTN_A));
+            mem_write32(d + 8, 0x80808080u);
+            return 1;
+        }
+        mem_write32(d + 4, (u32)(u16)~pad->buttons | 0x80800000u);
+        if (pad->awAnalog)
+            mem_write32(d + 8, (u32)pad->aw[0] | ((u32)pad->aw[1] << 8) | ((u32)pad->aw[2] << 16) | ((u32)pad->aw[3] << 24));
+        else
+            mem_write32(d + 8, (u32)pad->jx | ((u32)pad->jy << 8) | 0x80800000u);
+        return 1;
+    }
+    response(recv, MAPLE_RESP_UNKNOWN_CMD, from, self, 0);
+    return 1;
+}
+
 static int device_command(int port, u32 frame, u32 dataAddr, u32 recv)
 {
     const MaplePad *pad = &s_pads[port];
     u32 cmd = frame & 0xFF, to = (frame >> 8) & 0xFF, from = (frame >> 16) & 0xFF, words = frame >> 24;
     u32 self = (u32)(port << 6) | 0x20 | (port == maple_controller1_port() ? 0x01 : 0) | (s_rumblePlugged ? 0x02 : 0);
+    if (g_machine == MACHINE_NAOMI) return port == 0 ? mie_command(frame, dataAddr, recv) : 0;
+    if (g_machine == MACHINE_ATOMISWAVE) return aw_pad_command(port, frame, dataAddr, recv);
     if (port == s_kbPort) return keyboard_command(port, frame, dataAddr, recv);
     if (!pad->connected) return 0;
     if ((to & 0x20) == 0)

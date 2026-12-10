@@ -87,7 +87,7 @@ static int find_directory(FILE *f, u32 *start, u32 *size, u32 *count)
 struct ZipEntry
 {
     char name[ARCHIVE7Z_NAME_MAX];
-    u32 method, packed, size, local;
+    u32 method, packed, size, local, crc;
 };
 
 static int read_entries(FILE *f, ZipEntry **out, char *error, int errorSize)
@@ -115,6 +115,7 @@ static int read_entries(FILE *f, ZipEntry **out, char *error, int errorSize)
         u32 nameLen, extra, comment;
         if (pos + 46 > size || le32(dir + pos) != SIG_CENTRAL) break;
         e[i].method = le16(dir + pos + 10);
+        e[i].crc = le32(dir + pos + 16);
         e[i].packed = le32(dir + pos + 20);
         e[i].size = le32(dir + pos + 24);
         nameLen = le16(dir + pos + 28);
@@ -141,7 +142,56 @@ static int zip_entry(void *ctx, u32 i, char *name, int size)
     return len && e->name[len - 1] == '/';
 }
 
-static int extract_entry(FILE *f, const ZipEntry *e, FILE *dst, u8 *in, u8 *outBuf, Archive7zProgress progress,
+int archivezip_list(const char *path, Archive7zEntry *out, int max, char *error, int errorSize)
+{
+    FILE *f = fopen(path, "rb");
+    ZipEntry *e;
+    int n, i;
+    if (!f)
+    {
+        set_error(error, errorSize, "cannot open the archive");
+        return -1;
+    }
+    n = read_entries(f, &e, error, errorSize);
+    fclose(f);
+    if (n < 0) return -1;
+    for (i = 0; i < n && i < max; i++)
+    {
+        size_t len = strlen(e[i].name);
+        memcpy(out[i].name, e[i].name, sizeof(out[i].name));
+        out[i].size = e[i].size;
+        out[i].isDir = len && e[i].name[len - 1] == '/';
+    }
+    free(e);
+    return n;
+}
+
+struct ZipSink
+{
+    FILE *file;
+    u8 *mem;
+    u32 memSize, memPos;
+    ArchiveZipData fn;
+    void *user;
+    u32 crc;
+};
+
+static int sink_write(ZipSink *s, const u8 *p, u32 n)
+{
+    if (s->fn)
+    {
+        s->crc = (u32)crc32(s->crc, p, n);
+        s->memPos += n;
+        return s->fn(s->user, p, n);
+    }
+    if (s->file) return fwrite(p, 1, n, s->file) == n ? 0 : -1;
+    if (n > s->memSize - s->memPos) return -1;
+    memcpy(s->mem + s->memPos, p, n);
+    s->memPos += n;
+    return 0;
+}
+
+static int extract_entry(FILE *f, const ZipEntry *e, ZipSink *dst, u8 *in, u8 *outBuf, Archive7zProgress progress,
                          void *user, u64 *done, u64 total)
 {
     u8 head[30];
@@ -155,7 +205,7 @@ static int extract_entry(FILE *f, const ZipEntry *e, FILE *dst, u8 *in, u8 *outB
         while (left)
         {
             u32 n = left < BUF_SIZE ? left : BUF_SIZE;
-            if (fread(in, 1, n, f) != n || fwrite(in, 1, n, dst) != n) return -1;
+            if (fread(in, 1, n, f) != n || sink_write(dst, in, n) != 0) return -1;
             left -= n;
             *done += n;
             if (progress && !progress(user, *done, total)) return -2;
@@ -183,7 +233,7 @@ static int extract_entry(FILE *f, const ZipEntry *e, FILE *dst, u8 *in, u8 *outB
         if (zr != Z_OK && zr != Z_STREAM_END) break;
         {
             u32 got = BUF_SIZE - z.avail_out;
-            if (got && fwrite(outBuf, 1, got, dst) != got) break;
+            if (got && sink_write(dst, outBuf, got) != 0) break;
             *done += got;
             if (progress && !progress(user, *done, total))
             {
@@ -250,7 +300,12 @@ int archivezip_extract(const char *path, const char *outDir, Archive7zProgress p
             r = -1;
             break;
         }
-        x = extract_entry(f, &e[i], out, in, outBuf, progress, user, &done, total);
+        {
+            ZipSink sink;
+            memset(&sink, 0, sizeof(sink));
+            sink.file = out;
+            x = extract_entry(f, &e[i], &sink, in, outBuf, progress, user, &done, total);
+        }
         fclose(out);
         if (x == -2)
         {
@@ -265,6 +320,88 @@ int archivezip_extract(const char *path, const char *outDir, Archive7zProgress p
         }
     }
     if (r == 0 && count > 0) archive7z_patch_sheets(outDir, (u32)count, zip_entry, e);
+    free(in);
+    free(outBuf);
+    free(e);
+    fclose(f);
+    return r;
+}
+
+int archivezip_read_file(const char *path, const char *name, u32 crc, u8 *buf, u32 size, char *error, int errorSize)
+{
+    FILE *f = fopen(path, "rb");
+    ZipEntry *e = NULL;
+    u8 *in = NULL, *outBuf = NULL;
+    u64 done = 0;
+    int count, i, r = -1;
+    if (!f)
+    {
+        set_error(error, errorSize, "cannot open the archive");
+        return -1;
+    }
+    count = read_entries(f, &e, error, errorSize);
+    for (i = 0; i < count; i++)
+        if (crc ? e[i].crc == crc : !_stricmp(e[i].name, name)) break;
+    if (count >= 0 && i == count) set_error(error, errorSize, "file not in the archive");
+    else if (count >= 0 && e[i].size != size) set_error(error, errorSize, "file of an unexpected size in the archive");
+    else if (count >= 0)
+    {
+        in = (u8 *)malloc(BUF_SIZE);
+        outBuf = (u8 *)malloc(BUF_SIZE);
+        if (!in || !outBuf) set_error(error, errorSize, "out of memory");
+        else
+        {
+            ZipSink sink;
+            memset(&sink, 0, sizeof(sink));
+            sink.mem = buf;
+            sink.memSize = size;
+            if (extract_entry(f, &e[i], &sink, in, outBuf, NULL, NULL, &done, size) == 0 && sink.memPos == size) r = 0;
+            else set_error(error, errorSize, "damaged zip archive");
+        }
+    }
+    free(in);
+    free(outBuf);
+    free(e);
+    fclose(f);
+    return r;
+}
+
+int archivezip_read_stream(const char *path, const char *name, u32 crc, u32 size, ArchiveZipData fn, void *user, char *error,
+                           int errorSize)
+{
+    FILE *f = fopen(path, "rb");
+    ZipEntry *e = NULL;
+    u8 *in = NULL, *outBuf = NULL;
+    u64 done = 0;
+    int count, i, r = -1;
+    if (!f)
+    {
+        set_error(error, errorSize, "cannot open the archive");
+        return -1;
+    }
+    count = read_entries(f, &e, error, errorSize);
+    for (i = 0; i < count; i++)
+        if (crc ? e[i].crc == crc : !_stricmp(e[i].name, name)) break;
+    if (count >= 0 && i == count) set_error(error, errorSize, "file not in the archive");
+    else if (count >= 0 && e[i].size != size) set_error(error, errorSize, "file of an unexpected size in the archive");
+    else if (count >= 0)
+    {
+        in = (u8 *)malloc(BUF_SIZE);
+        outBuf = (u8 *)malloc(BUF_SIZE);
+        if (!in || !outBuf) set_error(error, errorSize, "out of memory");
+        else
+        {
+            ZipSink sink;
+            memset(&sink, 0, sizeof(sink));
+            sink.fn = fn;
+            sink.user = user;
+            sink.crc = (u32)crc32(0, NULL, 0);
+            if (extract_entry(f, &e[i], &sink, in, outBuf, NULL, NULL, &done, size) == 0 && sink.memPos == size &&
+                sink.crc == e[i].crc)
+                r = 0;
+            else set_error(error, errorSize, "damaged zip archive");
+        }
+    }
     free(in);
     free(outBuf);
     free(e);

@@ -11,6 +11,7 @@
 #include "../core/prof.h"
 #include "../core/state.h"
 #include "../core/sched.h"
+#include "../hw/naomi.h"
 #include "../hw/pvr.h"
 #include "../mem/mem.h"
 #include "sh4_mmu.h"
@@ -30,6 +31,7 @@ void sh4_mmr_set_cable(int cable) { s_cable = cable; }
 
 static u16 read_pdtra(void)
 {
+    if (g_machine == MACHINE_NAOMI) return naomi_pdtra_read();
     u32 ctrl = s_pctra & 0xF, data = s_pdtra & 0xF;
     u16 v = (ctrl == 0x8 || ctrl == 0xB) ? 3 : 0;
     if (ctrl == 0xB && data == 2) v = 0;
@@ -88,13 +90,14 @@ static u32 tmu_count(int ch)
 }
 
 int g_sh4_tmu_poll_skip = 1;
+u32 g_sh4_tmu_work_pr;
 
 static u32 tmu_read(int ch)
 {
     static u64 last;
     static u32 streak;
     u64 now = sched_now_exact();
-    streak = now - last < 1000 ? streak + 1 : 0;
+    streak = now - last < 1000 && !(g_sh4_tmu_work_pr && g_sh4.pr == g_sh4_tmu_work_pr) ? streak + 1 : 0;
     last = now;
     if (streak >= 16 && s_tmu[ch].running && g_sh4_tmu_poll_skip)
     {
@@ -320,7 +323,7 @@ u32 sh4_p4_read(u32 addr, int size)
     case 0xFFD00004: return g_intc.ipra;
     case 0xFFD00008: return g_intc.iprb;
     case 0xFFD0000C: return g_intc.iprc;
-    case 0xFFD00010: return g_intc.iprd;
+    case 0xFFD00010: return 0;
     case 0xFFD80000: return s_tocr;
     case 0xFFD80004: return s_tstr;
     case 0xFFD80008: return s_tmu[0].tcor;
@@ -409,7 +412,7 @@ void sh4_p4_write(u32 addr, u32 value, int size)
     case 0xFF800024: s_rtcor = (u16)value; return;
     case 0xFF800028: return;
     case 0xFF80002C: s_pctra = value; return;
-    case 0xFF800030: s_pdtra = (u16)value; return;
+    case 0xFF800030: s_pdtra = (u16)value; if (g_machine == MACHINE_NAOMI) naomi_pdtra_write((u16)value); return;
     case 0xFF800040: s_pctrb = value; return;
     case 0xFF800044: s_pdtrb = (u16)value; return;
     case 0xFF800048: s_gpioic = (u16)value; return;
@@ -426,7 +429,7 @@ void sh4_p4_write(u32 addr, u32 value, int size)
     case 0xFFD00004: g_intc.ipra = (u16)value; sh4_irq_update(); return;
     case 0xFFD00008: g_intc.iprb = (u16)value; sh4_irq_update(); return;
     case 0xFFD0000C: g_intc.iprc = (u16)value; sh4_irq_update(); return;
-    case 0xFFD00010: g_intc.iprd = (u16)value; sh4_irq_update(); return;
+    case 0xFFD00010: return;
 
     case 0xFFD80000: s_tocr = (u8)value; return;
     case 0xFFD80004:

@@ -26,6 +26,7 @@ struct TaStrip
     u32 clip;
     u32 pass;
     u32 uvIn;
+    u32 key;
 };
 
 #define TA_UV_UNKNOWN 0xFFu

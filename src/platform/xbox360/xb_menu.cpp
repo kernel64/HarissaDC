@@ -24,6 +24,7 @@
 #include "../../disc/redump.h"
 #include "xb_ach.h"
 #include "xb_fs.h"
+#include "xb_naomi.h"
 #include "xb_ra.h"
 #include "xb_ui.h"
 
@@ -1343,6 +1344,22 @@ int ArchivePrepare(IDirect3DDevice9 *dev, const char *path, char *image, int ima
     return -1;
 }
 
+int NaomiPrepare(IDirect3DDevice9 *dev, int index, const char *zipPath, const char *biosDir, char *image, int imageSize,
+                 NaomiDefaults *defaults, char *error, int errorSize)
+{
+    PrepareUi p;
+    const char *name = strrchr(zipPath, '\\');
+    int r;
+    p.dev = dev;
+    p.background = NULL;
+    p.user = NULL;
+    p.name = name ? name + 1 : zipPath;
+    p.last = 0;
+    UiInputInit(&p.in);
+    r = XbNaomiPrepare(index, zipPath, biosDir, image, imageSize, prepare_progress, &p, defaults, error, errorSize);
+    return r == 0 ? 1 : r == 1 ? 0 : -1;
+}
+
 #define GAMES_MAX 1024
 
 struct GameEntry
@@ -1355,6 +1372,7 @@ struct GameEntry
     u32 size;
     int discs;
     int archive;
+    int naomi;
     int sub;
     int fav;
     int renamed;
@@ -1367,13 +1385,21 @@ static void add_game(const char *dir, const char *name, u32 size, int sub)
 {
     GameEntry *g;
     if (s_gameCount >= GAMES_MAX) return;
-    g = &s_games[s_gameCount++];
+    g = &s_games[s_gameCount];
+    xb_fs_join(g->path, sizeof(g->path), dir, name);
+    if (XbNaomiIsGdDisc(g->path)) return;
+    s_gameCount++;
     memset(g, 0, sizeof(*g));
     xb_fs_join(g->path, sizeof(g->path), dir, name);
     strncpy(g->file, name, sizeof(g->file) - 1);
     g->size = size;
     g->discs = 1;
     g->archive = game_is_archive(name);
+    if (g->archive && XbNaomiSetOf(g->path, NULL) >= 0)
+    {
+        g->archive = 0;
+        g->naomi = 1;
+    }
     g->sub = sub;
 }
 
@@ -1511,7 +1537,7 @@ static void group_games(void)
         u32 numbers;
         int numA;
         size_t dirLen;
-        if (!a->discs) continue;
+        if (!a->discs || a->naomi) continue;
         game_disc_key(base_of(a->path), keyA, sizeof(keyA));
         dirLen = base_of(a->path) - a->path;
         memcpy(dirA, a->path, dirLen);
@@ -1523,7 +1549,7 @@ static void group_games(void)
             GameEntry *b = &s_games[j];
             char keyB[160];
             int numB;
-            if (!b->discs || _strnicmp(b->path, dirA, dirLen) || strchr(b->path + dirLen, '\\')) continue;
+            if (!b->discs || b->naomi || _strnicmp(b->path, dirA, dirLen) || strchr(b->path + dirLen, '\\')) continue;
             game_disc_key(base_of(b->path), keyB, sizeof(keyB));
             numB = game_disc_number(base_of(b->path));
             if (strcmp(keyA, keyB))
@@ -1812,6 +1838,20 @@ static void scan_games(const Config *c)
     for (i = 0; i < s_gameCount; i++)
     {
         GameEntry *g = &s_games[i];
+        if (g->naomi)
+        {
+            NaomiSet ns;
+            int aw = 0;
+            memset(&g->info, 0, sizeof(g->info));
+            if (XbNaomiSetOf(g->path, &ns) >= 0)
+            {
+                _snprintf(g->info.title, sizeof(g->info.title) - 1, "%s", ns.title);
+                aw = (ns.flags & NAOMI_SET_ATOMISWAVE) != 0;
+            }
+            strcpy(g->info.device, aw ? "Atomiswave" : "NAOMI");
+            g->naomi = aw ? 2 : 1;
+            g->infoOk = 1;
+        }
         if (!g->infoOk)
         {
             g->infoOk = read_info(g);
@@ -1978,6 +2018,7 @@ static void art_game(const GameEntry *g, ArtGame *a)
     else
         strncpy(a->title, g->shown, sizeof(a->title) - 1);
     strncpy(a->file, g->file, sizeof(a->file) - 1);
+    a->naomi = g->naomi;
 }
 
 static void card_draw(const GameEntry *g, const ArtView *v, int busy, float selAt)

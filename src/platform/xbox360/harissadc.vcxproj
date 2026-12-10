@@ -101,6 +101,7 @@
     <ClCompile Include="xb_audio.cpp" />
     <ClCompile Include="xb_lang.cpp" />
     <ClCompile Include="xb_menu.cpp" />
+    <ClCompile Include="xb_naomi.cpp" />
     <ClCompile Include="xb_pad.cpp" />
     <ClCompile Include="xb_png.cpp" />
     <ClCompile Include="xb_art.cpp" />

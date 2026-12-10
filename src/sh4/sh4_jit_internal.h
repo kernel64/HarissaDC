@@ -89,7 +89,7 @@ void sh4_jit_gen_refill_copy(PpcCode *c, u32 *out[2][2]);
 
 struct Sh4JitLookup
 {
-    const u32 *ramBlock;
+    const u32 *const *ramBlockDir;
     const u8 *blocks;
     u32 blockSize, offPc, offCode, offFpMode, offNextVersion;
     const u32 *jcache;
@@ -104,7 +104,7 @@ int sh4_jit_op_pure(u16 op);
 int sh4_jit_add_fast_site(const u32 *fault, const u32 *site, const u32 *stub);
 int sh4_jit_fast_room(u32 n);
 
-void sh4_jit_add_link(u32 *site, u32 *exit, u32 targetPc, u32 targetOff, u32 fpMode, int deferred);
+void sh4_jit_add_link(u32 *site, u32 *exit, u32 targetPc, u32 targetOff, u32 fpMode, int deferred, u32 *busyExit);
 
 void sh4_jit_note_literal(u32 addr, u32 bytes);
 int sh4_jit_literal_written(u32 addr);

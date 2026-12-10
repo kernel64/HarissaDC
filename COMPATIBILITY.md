@@ -52,7 +52,24 @@ Your reports fill this list: open an issue with the game, its format and what yo
 | Vanishing Point | Playable | Console | Bands when overtaking fixed. |
 | The Typing of the Dead | Playable | Console | Plays with a USB keyboard. |
 | Tomb Raider Chronicles | Playable | Console | Windows CE game; no longer stops when Lara looks around. |
-| NeoGeo Battle Coliseum | Not working yet | Console | |
+| NeoGeo Battle Coliseum | Playable | Console | 60 fps, fights. |
+| **Arcade** | | | |
+| Slash Out (NAOMI) | Playable | Console | 60 fps. |
+| Power Stone (NAOMI) | Playable | Console | 60 fps, fights. |
+| Radirgy Noa (NAOMI) | Playable | Console | 56-60 fps. |
+| Illvelo (NAOMI) | Playable | Console | 58 fps. |
+| Crazy Taxi (NAOMI, decrypted dump) | Playable | Console | |
+| The King of Fighters XI (Atomiswave) | Playable | Console | 60 fps. |
+| Giant Gram 2000 (NAOMI) | Starts | PC | |
+| Melty Blood Actress Again (NAOMI) | Starts | PC | |
+| Power Stone 2 (NAOMI) | Starts | PC | Four players. |
+| Marvel vs. Capcom 2 (NAOMI, decrypted dump) | Starts | PC | |
+| 18 Wheeler (NAOMI, decrypted dump) | Starts | PC | |
+| Death Crimson OX (NAOMI, decrypted dump) | Starts | PC | |
+| Confidential Mission (NAOMI, decrypted dump) | Starts | PC | |
+| Shooting Love 2007 (NAOMI, decrypted dump) | Starts | PC | |
+| Tetris Kiwamemichi (NAOMI GD-ROM) | Starts | PC | |
+| Dragon Treasure 3 (NAOMI GD-ROM) | Not working yet | PC | Waits for its network server. |
 
 Status: **Playable** (can be played through as far as tested), **Starts** (boots and shows
 its menus, gameplay not checked yet), **Slow** (works but below full speed), **Too slow**

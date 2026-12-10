@@ -27,6 +27,7 @@
 #define MAX_BLOCKS (1u << 18)
 #define MAX_LINKS (1u << 18)
 #define RAM_PAGES (RAM_SIZE >> 12)
+#define RAM_PAGES_MAX (RAM_SIZE_MAX >> 12)
 #define DEAD_TARGET 0xFFFFFFFFu
 
 struct JitBlock
@@ -60,6 +61,7 @@ struct JitBlock
 struct LinkSite
 {
     u32 *site, *exit;
+    u32 *busyExit;
     u32 target, off, fpMode;
     u32 savedTarget;
     u32 inList;
@@ -98,20 +100,46 @@ static void new_pair(void)
 }
 static JitBlock *s_blocks;
 static u32 s_blockCount;
-static u32 *s_ramBlock;
-static u8 s_pages[RAM_PAGES];
-static u8 s_spills[RAM_PAGES];
-static u8 s_codeBits[RAM_SIZE / 16];
+#define RB_ENTRIES 2048u
+static u32 **s_rbDir;
+static u32 *s_rbZero;
+static u32 s_rbPages;
+#define RB_CHUNK_BYTES 0x10000u
+#define RB_CHUNK_PAGES (RB_CHUNK_BYTES / (RB_ENTRIES * 4u))
+#define RB_MAX_CHUNKS ((RAM_SIZE_MAX >> 12) / RB_CHUNK_PAGES)
+static u32 *s_rbChunks[RB_MAX_CHUNKS];
+static u32 s_rbChunkCount, s_rbChunkUsed;
+#define RB(off) (s_rbDir[(off) >> 12][((off) & 4095u) >> 1])
+static u32 *rb_page(u32 page)
+{
+    u32 *p = s_rbDir[page];
+    if (p != s_rbZero) return p;
+    if (!s_rbChunkCount || s_rbChunkUsed == RB_CHUNK_PAGES)
+    {
+        if (s_rbChunkCount == RB_MAX_CHUNKS) return NULL;
+        p = (u32 *)mem_big_alloc(RB_CHUNK_BYTES);
+        if (!p) return NULL;
+        s_rbChunks[s_rbChunkCount++] = p;
+        s_rbChunkUsed = 0;
+    }
+    p = s_rbChunks[s_rbChunkCount - 1] + s_rbChunkUsed++ * RB_ENTRIES;
+    s_rbDir[page] = p;
+    s_rbPages++;
+    return p;
+}
+static u8 s_pages[RAM_PAGES_MAX];
+static u8 s_spills[RAM_PAGES_MAX];
+static u8 *s_codeBits;
 #define CODE_BIT(off) (s_codeBits[(off) >> 4] & (1u << (((off) >> 1) & 7)))
-static u8 s_busyBits[RAM_SIZE / 16];
-static u8 s_loopBits[RAM_SIZE / 16];
+static u8 *s_busyBits;
+static u8 *s_loopBits;
 #define LOOP_BIT(off) (s_loopBits[(off) >> 4] & (1u << (((off) >> 1) & 7)))
 #define BUSY_BIT(off) (s_busyBits[(off) >> 4] & (1u << (((off) >> 1) & 7)))
-static u8 s_libWaitBits[RAM_SIZE / 16], s_libPollBits[RAM_SIZE / 16];
+static u8 *s_libWaitBits, *s_libPollBits;
 #define LIBPOLL_BIT(off) (s_libPollBits[(off) >> 4] & (1u << (((off) >> 1) & 7)))
 #define LIBWAIT_BIT(off) (s_libWaitBits[(off) >> 4] & (1u << (((off) >> 1) & 7)))
 static u8 *s_shadow;
-static u8 s_litBits[RAM_SIZE / 32];
+static u8 *s_litBits;
 
 static void mark_code(u32 off, u32 bytes)
 {
@@ -132,8 +160,53 @@ static void mark_code(u32 off, u32 bytes)
     for (off &= ~1u; off < end && off < RAM_SIZE; off += 2) s_codeBits[off >> 4] |= (u8)(1u << ((off >> 1) & 7));
 }
 
-static u8 s_insnBits[RAM_SIZE / 16];
-static u8 s_litWritten[RAM_SIZE / 32];
+static u8 *s_insnBits;
+static u8 *s_litWritten;
+
+#define BITMAPS_SIZE(ram) ((ram) / 16 * 6 + (ram) / 32 * 2)
+static u8 *s_bitmaps;
+static u32 s_tablesRam;
+
+static int jit_size_tables(void)
+{
+    u32 p, ram = RAM_SIZE;
+    if (s_tablesRam == ram && s_rbDir && s_bitmaps) return 0;
+    for (p = 0; p < s_rbChunkCount; p++) mem_big_free(s_rbChunks[p], RB_CHUNK_BYTES);
+    s_rbChunkCount = s_rbChunkUsed = 0;
+    mem_big_free(s_rbDir, (s_tablesRam >> 12) * (u32)sizeof(u32 *));
+    s_rbDir = NULL;
+    mem_big_free(s_bitmaps, BITMAPS_SIZE(s_tablesRam));
+    s_bitmaps = NULL;
+    free(s_shadow);
+    s_shadow = NULL;
+    s_tablesRam = 0;
+    s_rbPages = 0;
+    if (!s_rbZero) s_rbZero = (u32 *)mem_big_alloc(RB_ENTRIES * (u32)sizeof(u32));
+    s_rbDir = (u32 **)mem_big_alloc((ram >> 12) * (u32)sizeof(u32 *));
+    s_bitmaps = (u8 *)mem_big_alloc(BITMAPS_SIZE(ram));
+    if (!s_rbZero || !s_rbDir || !s_bitmaps)
+    {
+        mem_big_free(s_rbDir, (ram >> 12) * (u32)sizeof(u32 *));
+        mem_big_free(s_bitmaps, BITMAPS_SIZE(ram));
+        s_rbDir = NULL;
+        s_bitmaps = NULL;
+        LOG_ERROR("[jit] out of memory for the tables of %u MB of RAM", ram >> 20);
+        return -1;
+    }
+    for (p = 0; p < (ram >> 12); p++) s_rbDir[p] = s_rbZero;
+    s_codeBits = s_bitmaps;
+    s_busyBits = s_codeBits + ram / 16;
+    s_loopBits = s_busyBits + ram / 16;
+    s_libWaitBits = s_loopBits + ram / 16;
+    s_libPollBits = s_libWaitBits + ram / 16;
+    s_insnBits = s_libPollBits + ram / 16;
+    s_litBits = s_insnBits + ram / 16;
+    s_litWritten = s_litBits + ram / 32;
+    memset(s_pages, 0, sizeof(s_pages));
+    memset(s_spills, 0, sizeof(s_spills));
+    s_tablesRam = ram;
+    return 0;
+}
 
 static void mark_insns(u32 off, u32 bytes)
 {
@@ -184,7 +257,7 @@ int sh4_jit_literal_written(u32 addr)
 }
 static LinkSite *s_links;
 static u32 s_linkCount;
-static u32 s_pageLinks[RAM_PAGES];
+static u32 s_pageLinks[RAM_PAGES_MAX];
 static u32 *s_exit;
 static int s_enabled, s_reference;
 static Sh4JitStats s_stats;
@@ -203,7 +276,7 @@ static FnDesc s_enterDesc, s_nfKernelDesc, s_nfKernelRamDesc;
 
 static u32 find_block_at(u32 off, u32 pc, u32 mode)
 {
-    u32 *slot = &s_ramBlock[(off & (RAM_SIZE - 1)) >> 1], idx = *slot, *prev = slot, depth = 0;
+    u32 *slot = &RB(off & (RAM_SIZE - 1)), idx = *slot, *prev = slot, depth = 0;
     while (idx)
     {
         JitBlock *b = &s_blocks[idx - 1];
@@ -237,7 +310,7 @@ u32 g_sh4_jit_exit_fail[11];
 static u32 mode_of_first(u32 pc)
 {
     int ok;
-    u32 off = sh4_mmu_peek(pc, &ok) & (RAM_SIZE - 1), idx = ok ? s_ramBlock[off >> 1] : 0;
+    u32 off = sh4_mmu_peek(pc, &ok) & (RAM_SIZE - 1), idx = ok ? RB(off) : 0;
     return idx ? s_blocks[idx - 1].fpMode : 0;
 }
 
@@ -246,8 +319,8 @@ static void lookup_why(u32 pc, u32 mode)
     const u8 *tc = (const u8 *)sh4_mmu_tc() + ((pc >> 10) & 4095) * MMU_TC_ENTRY;
     u32 tag = ((((pc >> 10) << 1) | ((mode & MMU_MD) ? 1u : 0u)) + 1) | (g_ccn.pteh << 24), idx, off;
     if (*(const u32 *)(tc + MMU_TC_OFF_TAG_READ) != tag) { g_sh4_jit_lookup_why[0]++; return; }
-    off = (pc + *(const u32 *)(tc + MMU_TC_OFF_RAM_DELTA)) & 0xFFFFFFu;
-    idx = s_ramBlock[off >> 1];
+    off = (pc + *(const u32 *)(tc + MMU_TC_OFF_RAM_DELTA)) & (RAM_SIZE - 1);
+    idx = RB(off);
     if (!idx) { g_sh4_jit_lookup_why[1]++; return; }
     if (s_blocks[idx - 1].pc != pc) { g_sh4_jit_lookup_why[2]++; return; }
     while (idx && !sh4_jit_key_match(mode, s_blocks[idx - 1].fpMode)) idx = s_blocks[idx - 1].nextVersion;
@@ -257,7 +330,7 @@ static void lookup_why(u32 pc, u32 mode)
 const Sh4JitLookup *sh4_jit_lookup(void)
 {
     static Sh4JitLookup l;
-    l.ramBlock = s_ramBlock;
+    l.ramBlockDir = (const u32 *const *)s_rbDir;
     l.blocks = (const u8 *)s_blocks;
     l.blockSize = (u32)sizeof(JitBlock);
     l.offPc = (u32)offsetof(JitBlock, pc);
@@ -327,6 +400,7 @@ static int fast_filter(EXCEPTION_POINTERS *ep)
 }
 #elif defined(SH4_JIT_ABI_ELFV1)
 static struct sigaction s_oldSegv;
+static int s_segvInstalled;
 static void fast_sigsegv(int sig, siginfo_t *si, void *ctx)
 {
     ucontext_t *uc = (ucontext_t *)ctx;
@@ -341,7 +415,12 @@ static void fast_sigsegv(int sig, siginfo_t *si, void *ctx)
     else raise(sig);
 }
 #endif
-void sh4_jit_add_link(u32 *site, u32 *exit, u32 target, u32 off, u32 fpMode, int deferred)
+static u32 *unchained(const LinkSite *l)
+{
+    return !l->deferred && l->busyExit ? l->busyExit : l->exit;
+}
+
+void sh4_jit_add_link(u32 *site, u32 *exit, u32 target, u32 off, u32 fpMode, int deferred, u32 *busyExit)
 {
     u32 page, idx;
     LinkSite *l;
@@ -351,6 +430,7 @@ void sh4_jit_add_link(u32 *site, u32 *exit, u32 target, u32 off, u32 fpMode, int
     l = &s_links[s_linkCount];
     l->site = site;
     l->exit = exit;
+    l->busyExit = busyExit;
     l->target = target;
     l->savedTarget = target;
     l->off = off;
@@ -366,6 +446,8 @@ void sh4_jit_add_link(u32 *site, u32 *exit, u32 target, u32 off, u32 fpMode, int
         *site = ppc_b_word(site, s_blocks[idx - 1].code);
         s_stats.links++;
     }
+    else if (unchained(l) != exit)
+        *site = ppc_b_word(site, unchained(l));
 }
 
 static void link_resolve(const JitBlock *b)
@@ -407,6 +489,8 @@ static void promote_head(u32 pc)
             patch_branch(l->site, s_blocks[idx - 1].code);
             s_stats.links++;
         }
+        else if (l->busyExit)
+            patch_branch(l->site, l->busyExit);
     }
     s_stats.busyHeads++;
 }
@@ -423,7 +507,7 @@ static void unlink_page(u32 page)
             l->inList = 0;
             continue;
         }
-        if (*l->site != ppc_b_word(l->site, l->exit)) patch_branch(l->site, l->exit);
+        if (*l->site != ppc_b_word(l->site, unchained(l))) patch_branch(l->site, unchained(l));
         prev = &l->next;
     }
 }
@@ -578,17 +662,18 @@ static u32 rev_take(u32 off, u32 pc, u32 fpMode, u32 len)
             l->inList = 1;
         }
         t = l->deferred ? 0 : find_block_at(l->off, l->target, l->fpMode);
-        patch_branch(l->site, t ? s_blocks[t - 1].code : l->exit);
+        patch_branch(l->site, t ? s_blocks[t - 1].code : unchained(l));
     }
     first = e->linkFirst;
     b->firstLink = first;
     b->endLink = e->linkEnd;
-    b->nextVersion = s_ramBlock[off >> 1] && s_blocks[s_ramBlock[off >> 1] - 1].pc == pc ? s_ramBlock[off >> 1] : 0;
+    b->nextVersion = RB(off) && s_blocks[RB(off) - 1].pc == pc ? RB(off) : 0;
     b->idleFails = 0;
     b->idleHit = 0;
     b->writeTurns = 0;
     b->samples = 0;
-    s_ramBlock[off >> 1] = e->idx;
+    if (!rb_page(off >> 12)) return 0;
+    RB(off) = e->idx;
     jcache_clear_off(off);
     end = off + len;
     for (a = off & ~511u; a < end && a < RAM_SIZE; a += 512)
@@ -612,14 +697,14 @@ static u32 rev_take(u32 off, u32 pc, u32 fpMode, u32 len)
 
 static void clear_page(u32 page)
 {
-    u32 *slot = &s_ramBlock[page * 2048], i;
-    for (i = 0; i < 2048; i++)
+    u32 *slot = s_rbDir[page], i;
+    for (i = 0; i < RB_ENTRIES && slot != s_rbZero; i++)
         if (slot[i])
         {
             rev_keep(slot[i]);
             kill_block(slot[i]);
         }
-    memset(slot, 0, 2048 * sizeof(u32));
+    if (slot != s_rbZero) memset(slot, 0, RB_ENTRIES * sizeof(u32));
     memset(&s_codeBits[page * 256], 0, 256);
     memset(&s_insnBits[page * 256], 0, 256);
     memset(&s_busyBits[page * 256], 0, 256);
@@ -651,7 +736,7 @@ static void remark_after_kill(u32 lo, u32 end)
     for (h = lo >= 130 ? (lo - 130) & ~1u : 0; h < end && h < RAM_SIZE; h += 2)
     {
         u32 v;
-        for (v = s_ramBlock[h >> 1]; v; v = s_blocks[v - 1].nextVersion)
+        for (v = RB(h); v; v = s_blocks[v - 1].nextVersion)
         {
             u32 e = h + s_blocks[v - 1].len, from = h > lo ? h : lo, to = e < end ? e : end;
             for (a = from; a < to; a += 2)
@@ -668,14 +753,14 @@ static int kill_covering(u32 off)
     u32 w0 = off & ~3u, lo = w0 >= 130 ? w0 - 130 : 0, h, killedLo = ~0u, killedHi = 0, killedEnd = 0, *prev, i;
     for (h = lo & ~1u; h <= w0 + 2; h += 2)
     {
-        u32 idx = s_ramBlock[h >> 1], v, len = 0;
+        u32 idx = RB(h), v, len = 0;
         if (!idx) continue;
         for (v = idx; v; v = s_blocks[v - 1].nextVersion)
             if (s_blocks[v - 1].len > len) len = s_blocks[v - 1].len;
         if (h + len <= w0) continue;
         rev_keep(idx);
         kill_block(idx);
-        s_ramBlock[h >> 1] = 0;
+        RB(h) = 0;
         jcache_clear_off(h);
         if (h < killedLo) killedLo = h;
         killedHi = h;
@@ -699,8 +784,8 @@ static int kill_covering(u32 off)
                 l->inList = 0;
                 continue;
             }
-            if (l->off >= killedLo && l->off <= killedHi && !s_ramBlock[l->off >> 1] && *l->site != ppc_b_word(l->site, l->exit))
-                patch_branch(l->site, l->exit);
+            if (l->off >= killedLo && l->off <= killedHi && !RB(l->off) && *l->site != ppc_b_word(l->site, unchained(l)))
+                patch_branch(l->site, unchained(l));
             prev = &l->next;
         }
     }
@@ -746,19 +831,16 @@ void sh4_jit_flush(void)
 {
     s_fastCount = 0;
     jcache_clear();
-    if (!s_ramBlock) return;
-    memset(s_ramBlock, 0, (RAM_SIZE / 2) * sizeof(u32));
+    if (!s_rbDir || jit_size_tables() != 0) return;
+    {
+        u32 p;
+        for (p = 0; p < RAM_PAGES; p++)
+            if (s_rbDir[p] != s_rbZero) memset(s_rbDir[p], 0, RB_ENTRIES * sizeof(u32));
+    }
     memset(s_pages, 0, sizeof(s_pages));
     sh4_mmu_code_changed(~0u);
     memset(s_spills, 0, sizeof(s_spills));
-    memset(s_codeBits, 0, sizeof(s_codeBits));
-    memset(s_insnBits, 0, sizeof(s_insnBits));
-    memset(s_busyBits, 0, sizeof(s_busyBits));
-    memset(s_loopBits, 0, sizeof(s_loopBits));
-    memset(s_libWaitBits, 0, sizeof(s_libWaitBits));
-    memset(s_libPollBits, 0, sizeof(s_libPollBits));
-    memset(s_litWritten, 0, sizeof(s_litWritten));
-    memset(s_litBits, 0, sizeof(s_litBits));
+    memset(s_bitmaps, 0, BITMAPS_SIZE(RAM_SIZE));
     if (s_rev) memset(s_rev, 0, REV_SLOTS * sizeof(RevEntry));
     s_litPoolN = 0;
     memset(s_pageLinks, 0, sizeof(s_pageLinks));
@@ -914,6 +996,22 @@ static int countdown_verify(u32 pc, int k, s16 *cdOff, u16 *cdTurn, u32 words)
 static int untranslated(u32 a)
 {
     return a >= 0x80000000u && a < 0xC0000000u;
+}
+
+static u32 s_romPrevPc = ~0u, s_romPollPc = ~0u;
+static int s_romPollOk;
+
+static int rom_poll_loop(u32 pc)
+{
+    if (pc != s_romPollPc)
+    {
+        u16 ld = mem_read16(pc), ts = mem_read16(pc + 2), br = mem_read16(pc + 4);
+        u32 n = (ld >> 8) & 15;
+        s_romPollPc = pc;
+        s_romPollOk = (ld & 0xF00F) == 0x6002 && (ts & 0xF00F) == 0x2008 &&
+                      (((ts >> 8) & 15) == n || ((ts >> 4) & 15) == n) && (br == 0x89FC || br == 0x8BFC);
+    }
+    return s_romPollOk;
 }
 
 static void countdown_skip(const JitBlock *b)
@@ -1121,12 +1219,19 @@ static const u16 s_wceFrameCounter[32] = {
 int g_sh4_jit_wce_msg_poll;
 static const u16 s_wceMsgPoll[4] = { 0x9001, 0x402B, 0x0009, 0xFDE7 };
 
+static const u16 s_threadsYield[26] = {
+    0x4F22, 0x7FF8, 0x64F3, 0x7404, 0xBD5C, 0x0009, 0xBF7A, 0x0009, 0x2F02, 0xE304,
+    0x3033, 0x8902, 0x61F2, 0x7101, 0x2F12, 0x64F3, 0x7404, 0xBD5F, 0x0009, 0x64F2,
+    0xBF76, 0x0009, 0x7F08, 0x4F26, 0x000B, 0x0009,
+};
+
 static const LibLoop s_libLoops[] = {
     { "Sofdec server loop", 28, 42, s_sofdecServerLoop, 0, NULL },
     { "Windows CE DirectDraw Flip", 0, 32, s_wceDdrawFlip, 1, NULL },
     { "Windows CE DirectDraw GetFlipStatus", 0, 32, s_wceDdrawFlipStatus, 1, NULL },
     { "Windows CE frame counter", 0, 32, s_wceFrameCounter, 1, NULL },
     { "Windows CE message poll", 0, 4, s_wceMsgPoll, 1, &g_sh4_jit_wce_msg_poll },
+    { "Threads library yield", 0, 26, s_threadsYield, 1, NULL },
 };
 
 #define LIB_POLL_CYCLES 4096
@@ -1534,6 +1639,7 @@ static void native_doa2_strips(u32 pc)
     u32 *q = g_sq[0];
     int taDirect;
     NfIter *it = &s_nfIt;
+    const u32 ramMask = RAM_SIZE - 1;
     NfK kk;
     int useKernel = 0, ramKernel = 0;
     f32 sc0 = 1.0f, sc1 = 1.0f, sc2 = 1.0f, sc3 = 1.0f, sc4 = 1.0f, sc5 = 1.0f, sc6 = 1.0f, sc7 = 1.0f, sc8 = 1.0f, sc9 = 1.0f;
@@ -1583,13 +1689,13 @@ static void native_doa2_strips(u32 pc)
         f5 = it->f5; f6 = it->f6; f7 = it->f7; f11 = it->f11; \
         ran = it->ran; sz = 1; s_nfRedos++; goto L_BC4_x; } while (0)
 #define NF_RAM(off, a, at) do { u32 a_ = (a); if (((a_ ^ 0x0C000000u) & 0x1C000003u) || a_ >= 0xE0000000u) NF_STOP(at); \
-        (off) = a_ & (RAM_SIZE - 1); } while (0)
+        (off) = a_ & ramMask; } while (0)
 #define NF_PAIR(fa, fb, a, at) do { u32 c_ = (a); NF_RAM(o, c_, (at)); if ((c_ & 0x03FFFFFCu) == 0x03FFFFFCu) NF_STOP(at); \
-        o2 = (o + 4) & (RAM_SIZE - 1); fa = NF_LOAD(o); fb = NF_LOAD(o2); } while (0)
+        o2 = (o + 4) & ramMask; fa = NF_LOAD(o); fb = NF_LOAD(o2); } while (0)
 #define NF_SQ2(a, fa, fb, at) do { u32 b_ = (a) - 8; if ((b_ >> 26) != 0x38 || (b_ & 3)) NF_STOP(at); \
         NF_PUT(&g_sq[(b_ >> 5) & 1][(b_ >> 2) & 7], (fa)); NF_PUT(&g_sq[((b_ + 4) >> 5) & 1][((b_ + 4) >> 2) & 7], (fb)); } while (0)
 #define NF_PREF_SEND(a) do { u32 p_ = (a); if ((p_ & 0xFC000000u) == 0xE0000000u) { if (s_nfDry) nf_log(0, p_); else sh4_sq_flush(p_); } \
-        else if (((p_ >> 26) & 7) == 3) EMU_PREFETCH(g_ram + (p_ & (RAM_SIZE - 32))); } while (0)
+        else if (((p_ >> 26) & 7) == 3) EMU_PREFETCH(g_ram + (p_ & ramMask & ~31u)); } while (0)
 #define NF_SEND_VTX(a) do { u32 v_ = (a), *d_; \
         if (taDirect && !s_nfDry && !(v_ & 0x0380001Fu) && (d_ = pvr_ta_vertex8(r7)) != NULL) { d_[0] = r7; \
             NF_PUT(d_ + 1, qw1); NF_PUT(d_ + 2, f6); NF_PUT(d_ + 3, f7); NF_PUT(d_ + 4, f0); NF_PUT(d_ + 5, f1); \
@@ -1602,8 +1708,8 @@ static void native_doa2_strips(u32 pc)
 #define NF_SUF _f
 #define NF_EXACT 0
 #define NF_CHECK_ITER() do { if (!NF_SPAN_OK(r14, 24) || !NF_SPAN_OK(r4, 20)) NF_REDO(); } while (0)
-#define NF_PAIR_H(fa, fb, a, at) do { o = (a) & (RAM_SIZE - 1); fa = NF_LOAD(o); fb = NF_LOAD((o + 4) & (RAM_SIZE - 1)); } while (0)
-#define NF_RAM_H(off, a, at) ((off) = (a) & (RAM_SIZE - 1))
+#define NF_PAIR_H(fa, fb, a, at) do { o = (a) & ramMask; fa = NF_LOAD(o); fb = NF_LOAD((o + 4) & ramMask); } while (0)
+#define NF_RAM_H(off, a, at) ((off) = (a) & ramMask)
 #define NF_SQ_BEGIN() do { u32 b_ = r6 - 32; if ((b_ >> 26) != 0x38 || (b_ & 31)) NF_REDO(); q = g_sq[(b_ >> 5) & 1]; } while (0)
 #define NF_SQ2_W(a, fa, fb, at, k) do { NF_PUT(&q[k], (fa)); NF_PUT(&q[(k) + 1], (fb)); } while (0)
 #define NF_SQ_PCW() (q[0] = r7)
@@ -1613,7 +1719,7 @@ static void native_doa2_strips(u32 pc)
             NF_REDO(); } while (0)
 #define NF_STOP(at) do { NF_SCREEN(); NF_STOP_HERE(at); } while (0)
 #define NF_PREF_MID(a) do { u32 p_ = (a); if ((p_ & 0xFC000000u) == 0xE0000000u) NF_REDO(); \
-        if (((p_ >> 26) & 7) == 3) EMU_PREFETCH(g_ram + (p_ & (RAM_SIZE - 32))); } while (0)
+        if (((p_ >> 26) & 7) == 3) EMU_PREFETCH(g_ram + (p_ & ramMask & ~31u)); } while (0)
 #include "sh4_native_doa2.inc"
 #undef NF_SUF
 #undef NF_EXACT
@@ -1859,7 +1965,7 @@ static u32 compile_at(u32 off, u32 pc, u32 fpMode, int tier2)
     {
         if ((g_sh4.r[a] >> 26) == 0x38) info.sqRegs |= 1u << a;
         if ((g_sh4.r[a] >> 26) == 0x1F && sh4_ocram_simple()) info.ocRegs |= 1u << a;
-        if (((g_sh4.r[a] >> 26) & 7) == 3 && ((g_sh4.r[a] >> 24) & 3)) info.mirror = 1;
+        if (((g_sh4.r[a] >> 26) & 7) == 3 && (g_sh4.r[a] & 0x03FFFFFFu) >= RAM_SIZE) info.mirror = 1;
     }
     startLink = s_linkCount;
     sites = s_fastCount;
@@ -1956,7 +2062,7 @@ static u32 compile_at(u32 off, u32 pc, u32 fpMode, int tier2)
     b->pure = info.pure;
     b->headPure = info.pure || is_head_pure(ops, n);
     b->fpMode = fpMode;
-    b->nextVersion = s_ramBlock[off >> 1] && s_blocks[s_ramBlock[off >> 1] - 1].pc == pc ? s_ramBlock[off >> 1] : 0;
+    b->nextVersion = RB(off) && s_blocks[RB(off) - 1].pc == pc ? RB(off) : 0;
     b->firstLink = startLink;
     b->endLink = s_linkCount;
     b->len = n * 2 + 2;
@@ -1974,7 +2080,10 @@ static u32 compile_at(u32 off, u32 pc, u32 fpMode, int tier2)
     b->samples = 0;
     b->tier2 = (u16)tier2;
     s_blockCount++;
-    s_ramBlock[off >> 1] = s_blockCount;
+    {
+        u32 *page = rb_page(off >> 12);
+        if (page) page[(off & 4095u) >> 1] = s_blockCount;
+    }
     jcache_clear_off(off);
     end = off + n * 2 + 2;
     for (a = off & ~511u; a < end && a < RAM_SIZE; a += 512)
@@ -2202,6 +2311,16 @@ void sh4_jit_run(s32 cycles)
         }
         if ((off & 0x1C000000u) != 0x0C000000u)
         {
+            if (g_machine == MACHINE_ATOMISWAVE && g_sh4_jit_idle_skip && !g_sh4_irq_ready && s_romPrevPc == pc + 4 &&
+                rom_poll_loop(pc))
+            {
+                s_romPrevPc = ~0u;
+                s_stats.idleSkips++;
+                g_sh4_idle = 1;
+                g_sh4.cycles = 0;
+                break;
+            }
+            s_romPrevPc = pc;
             sh4_step();
             s_stats.interpSteps++;
             s_idlePc = 0;
@@ -2398,6 +2517,12 @@ void sh4_jit_run(s32 cycles)
     s_running = 0;
 }
 
+int sh4_jit_machine_changed(void)
+{
+    if (!s_mem) return 0;
+    return sh4_jit_init(s_mem, s_memWords * 4, s_flush);
+}
+
 int sh4_jit_init(void *execMem, u32 size, void (*flushIcache)(void *addr, u32 len))
 {
 #if SH4_JIT_CAN_RUN
@@ -2408,20 +2533,22 @@ int sh4_jit_init(void *execMem, u32 size, void (*flushIcache)(void *addr, u32 le
     s_mem = (u32 *)execMem;
     s_memWords = size / 4;
     s_flush = flushIcache;
-    if (!s_ramBlock) s_ramBlock = (u32 *)calloc(RAM_SIZE / 2, sizeof(u32));
-    if (!s_blocks) s_blocks = (JitBlock *)calloc(MAX_BLOCKS, sizeof(JitBlock));
-    if (!s_links) s_links = (LinkSite *)calloc(MAX_LINKS, sizeof(LinkSite));
-    if (!s_fast) s_fast = (FastSite *)malloc(MAX_FAST_SITES * sizeof(FastSite));
+    if (jit_size_tables() != 0) return -1;
+    if (!s_blocks) s_blocks = (JitBlock *)mem_big_alloc(MAX_BLOCKS * (u32)sizeof(JitBlock));
+    if (!s_links) s_links = (LinkSite *)mem_big_alloc(MAX_LINKS * (u32)sizeof(LinkSite));
+    if (!s_fast) s_fast = (FastSite *)mem_big_alloc(MAX_FAST_SITES * (u32)sizeof(FastSite));
 #if defined(SH4_JIT_ABI_ELFV1)
+    if (!s_segvInstalled)
     {
         struct sigaction sa;
+        s_segvInstalled = 1;
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = fast_sigsegv;
         sa.sa_flags = SA_SIGINFO;
         sigaction(SIGSEGV, &sa, &s_oldSegv);
     }
 #endif
-    if (!s_ramBlock || !s_blocks || !s_links) return -1;
+    if (!s_blocks || !s_links) return -1;
     c.buf = s_mem;
     c.pos = 0;
     c.cap = s_memWords;
@@ -2508,7 +2635,7 @@ u32 sh4_jit_block_code(u32 pc, const u32 **code)
         if (!mapped) return 0;
     }
     off &= RAM_SIZE - 1;
-    if (s_ramBlock && s_ramBlock[off >> 1] && s_blocks[s_ramBlock[off >> 1] - 1].pc == pc) idx = s_ramBlock[off >> 1];
+    if (s_rbDir && RB(off) && s_blocks[RB(off) - 1].pc == pc) idx = RB(off);
     if (!idx) return 0;
     *code = s_blocks[idx - 1].code;
     end = *code + s_blocks[idx - 1].words;
@@ -2518,6 +2645,7 @@ u32 sh4_jit_block_code(u32 pc, const u32 **code)
 void sh4_jit_stats(Sh4JitStats *out)
 {
     *out = s_stats;
+    out->tablePages = s_rbPages;
 }
 
 u32 *g_sh4_jit_fallbacks;

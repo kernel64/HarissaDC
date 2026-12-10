@@ -261,7 +261,7 @@ static void emit_load(Gen *g, int size)
         ppc_andi_(c, 4, 3, 3);
         slow2 = ppc_bc_fwd(c, 4, 0, PPC_EQ);
     }
-    ppc_rlwinm(c, 4, 3, 0, 11, size == 4 ? 29 : size == 2 ? 30 : 31);
+    ppc_rlwinm(c, 4, 3, 0, 32 - g_aram_bits, size == 4 ? 29 : size == 2 ? 30 : 31);
     if (size == 2) ppc_xori(c, 4, 4, 2);
     else if (size == 1) ppc_xori(c, 4, 4, 3);
     ppc_load_ptr_const(c, 5, ppc_addr_of(g_aram));
@@ -282,8 +282,8 @@ static void emit_store(Gen *g, u32 rv, int size)
     ppc_rlwinm(c, 4, 3, 0, 8, 8);
     ppc_cmpwi(c, 0, 4, 0);
     slow = ppc_bc_fwd(c, 4, 0, PPC_EQ);
-    ppc_rlwinm(c, 4, 3, 0, 11, size == 4 ? 29 : size == 2 ? 30 : 31);
-    ppc_rlwinm(c, 6, 4, 22, 21, 31);
+    ppc_rlwinm(c, 4, 3, 0, 32 - g_aram_bits, size == 4 ? 29 : size == 2 ? 30 : 31);
+    ppc_rlwinm(c, 6, 4, 22, 32 - (g_aram_bits - 10), 31);
     ppc_load_ptr_const(c, 5, ppc_addr_of(g->info->codePages));
     ppc_lbzx(c, 6, 5, 6);
     ppc_cmpwi(c, 0, 6, 0);

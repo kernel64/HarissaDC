@@ -12,6 +12,7 @@
 #include "../../core/log.h"
 #include "../../core/prof.h"
 #include "../../core/sched.h"
+#include "../../bios/hle_arcade.h"
 #include "../../bios/hle_bios.h"
 #include "../../disc/disc.h"
 #include "../../disc/disc_info.h"
@@ -24,7 +25,11 @@
 #include "../../hw/flash.h"
 #include "../../hw/gdrom.h"
 #include "../../hw/maple.h"
+#include "../../hw/mie_jvs.h"
+#include "../../hw/naomi_inputs.h"
 #include "../../hw/modem.h"
+#include "../../hw/naomi.h"
+#include "../../hw/atomiswave.h"
 #include "../../hw/pvr.h"
 #include "../../mem/mem.h"
 #include "../../hw/sound_thread.h"
@@ -47,6 +52,7 @@
 #include "xb_pvr.h"
 #include "../../hw/widescreen.h"
 #include "xb_ra.h"
+#include "xb_naomi.h"
 #include "xb_sampler.h"
 #include "xb_ui.h"
 extern "C" LONG NTAPI XexGetModuleHandle(PCSTR name, PHANDLE handle);
@@ -151,6 +157,55 @@ static u64 qpc_now(void)
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return (u64)t.QuadPart;
+}
+
+static u32 s_awCoins;
+static const NaomiInputProfile *s_naomiInputs;
+
+static u16 aw_bits_of_jvs(u16 jvsBits)
+{
+    u16 out = 0;
+    if (jvsBits & JVS_UP) out |= DC_BTN_UP;
+    if (jvsBits & JVS_DOWN) out |= DC_BTN_DOWN;
+    if (jvsBits & JVS_LEFT) out |= DC_BTN_LEFT;
+    if (jvsBits & JVS_RIGHT) out |= DC_BTN_RIGHT;
+    if (jvsBits & JVS_START) out |= DC_BTN_START;
+    if (jvsBits & JVS_BTN1) out |= DC_BTN_A;
+    if (jvsBits & JVS_BTN2) out |= DC_BTN_B;
+    if (jvsBits & JVS_BTN3) out |= DC_BTN_C;
+    if (jvsBits & JVS_BTN4) out |= DC_BTN_X;
+    if (jvsBits & JVS_BTN5) out |= DC_BTN_Y;
+    return out;
+}
+
+static int aw_profile_has_key(int key)
+{
+    const NaomiKey *k;
+    for (k = s_naomiInputs ? s_naomiInputs->keys : NULL; k && k->key != NK_COUNT; k++)
+        if (k->key == key) return 1;
+    return 0;
+}
+
+static void aw_pad_fix(const XINPUT_GAMEPAD *g, MaplePad *p, int player)
+{
+    static const int shoulder[2] = { NK_RB, NK_LB };
+    static const WORD shoulderMask[2] = { XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_LEFT_SHOULDER };
+    u16 b = p->buttons;
+    u16 out = (u16)(b & (DC_BTN_A | DC_BTN_B | DC_BTN_START | DC_BTN_UP | DC_BTN_DOWN | DC_BTN_LEFT | DC_BTN_RIGHT));
+    int k;
+    if (b & DC_BTN_X) out |= DC_BTN_C;
+    if (b & DC_BTN_Y) out |= DC_BTN_X;
+    for (k = 0; k < 2; k++)
+    {
+        int who;
+        u16 bits;
+        if (!(g->wButtons & shoulderMask[k]) || !aw_profile_has_key(shoulder[k])) continue;
+        if (naomi_input_key(s_naomiInputs, shoulder[k], &who, &bits, NULL) && who == 0) out |= aw_bits_of_jvs(bits);
+    }
+    if ((g->wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) && !aw_profile_has_key(NK_RB)) out |= DC_BTN_Y;
+    if (g->wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) out |= AW_BTN_SERVICE;
+    if (g->wButtons & XINPUT_GAMEPAD_LEFT_THUMB) s_awCoins |= 1u << player;
+    p->buttons = out;
 }
 
 static void pad_from_xinput(const XINPUT_GAMEPAD *g, MaplePad *p, const Config *cfg, int player)
@@ -313,7 +368,24 @@ static const char *const s_lateRenderWait[] = {
     "T3601N",
     "T15116N",
     "MK-51033",
+    "radirgyn",
+    "MK-5118650",
 };
+
+static const char *const s_presentLateList[] = {
+    "MK-5118650",
+};
+static int s_presentLate;
+
+static int present_late_of(const char *product)
+{
+    size_t k;
+    for (k = 0; k < sizeof(s_presentLateList) / sizeof(s_presentLateList[0]); k++)
+        if (!strcmp(product, s_presentLateList[k])) return 1;
+    return 0;
+}
+
+static int renderer_idle(void) { return !xb_pvr_busy(); }
 
 static const char *const s_fbReadback[] = {
     "T13002N",
@@ -413,9 +485,12 @@ static const WideProfile s_wideProfile[] = {
     { "", WIDE_OFF },
 };
 
+static char s_arcadeTitle[33], s_arcadeSet[32];
+
 static int wide_mode_of(const Config *c, const DiscInfo *info)
 {
-    const WidePatch *patch = wide_patch_find(info);
+    const WidePatch *patch = s_arcadeTitle[0] ? wide_patch_find_arcade(s_arcadeTitle, s_arcadeSet[0] ? s_arcadeSet : NULL)
+                                              : wide_patch_find(info);
     int mode = WIDE_OFF;
     size_t k;
     if (!c->gpuRender || c->aspect) mode = WIDE_OFF;
@@ -480,6 +555,18 @@ static int pal_shader_of(const char *product)
     return 0;
 }
 
+static const char *const s_clipMargins[] = {
+    "T46605D 71",
+};
+
+static int clip_margins_of(const char *product)
+{
+    size_t k;
+    for (k = 0; k < sizeof(s_clipMargins) / sizeof(s_clipMargins[0]); k++)
+        if (!strcmp(product, s_clipMargins[k])) return 1;
+    return 0;
+}
+
 static int exact_depth_of(const char *product)
 {
     size_t k;
@@ -489,6 +576,24 @@ static int exact_depth_of(const char *product)
 }
 
 extern int g_sh4_tmu_poll_skip;
+extern u32 g_sh4_tmu_work_pr;
+
+struct TmuWork
+{
+    const char *product;
+    u32 pr;
+};
+static const TmuWork s_tmuWork[] = {
+    { "T0003M", 0x8C108CAAu },
+};
+
+static u32 tmu_work_pr_of(const char *product)
+{
+    size_t k;
+    for (k = 0; k < sizeof(s_tmuWork) / sizeof(s_tmuWork[0]); k++)
+        if (!strcmp(product, s_tmuWork[k].product)) return s_tmuWork[k].pr;
+    return 0;
+}
 
 static int no_tmu_poll_skip_of(const char *product)
 {
@@ -558,17 +663,22 @@ static int gun_port_of(const char *product)
     return 0;
 }
 
-static void draw_gun_sight(void)
+static void draw_sight(float gx, float gy, D3DCOLOR ring)
 {
     float x, y, w, h, cx, cy;
     xb_display_rect(&x, &y, &w, &h);
-    cx = x + (s_gunX + 0.5f) * w / 640.0f;
-    cy = y + (s_gunY + 0.5f) * h / 480.0f;
-    UiRoundRing(cx - 13, cy - 13, 26, 26, 13, 3, D3DCOLOR_ARGB(230, 255, 60, 60));
+    cx = x + (gx + 0.5f) * w / 640.0f;
+    cy = y + (gy + 0.5f) * h / 480.0f;
+    UiRoundRing(cx - 13, cy - 13, 26, 26, 13, 3, ring);
     UiRect(cx - 1.5f, cy - 20, 3, 12, D3DCOLOR_ARGB(230, 255, 255, 255));
     UiRect(cx - 1.5f, cy + 8, 3, 12, D3DCOLOR_ARGB(230, 255, 255, 255));
     UiRect(cx - 20, cy - 1.5f, 12, 3, D3DCOLOR_ARGB(230, 255, 255, 255));
     UiRect(cx + 8, cy - 1.5f, 12, 3, D3DCOLOR_ARGB(230, 255, 255, 255));
+}
+
+static void draw_gun_sight(void)
+{
+    draw_sight(s_gunX, s_gunY, D3DCOLOR_ARGB(230, 255, 60, 60));
 }
 
 static DWORD s_rumbleStop[4];
@@ -806,6 +916,252 @@ static void vmu_load(const char *gameFolder, int shared)
     }
     maple_vmu_load(got == VMU_SIZE ? data : NULL);
     LOG_INFO("[emu] VMU: %s%s", s_vmuPath, got == VMU_SIZE ? "" : " (new, formatted)");
+}
+
+static char s_naomiSram[CONFIG_PATH_MAX], s_naomiEeprom[CONFIG_PATH_MAX], s_naomiMain[CONFIG_PATH_MAX], s_naomiCart[CONFIG_PATH_MAX];
+static char s_naomiCoin[CONFIG_PATH_MAX];
+static FILE *s_naomiImage;
+
+static int naomi_image_read(void *user, u32 offset, u8 *dst, u32 len)
+{
+    FILE *f = (FILE *)user;
+    size_t got = fseek(f, (long)offset, SEEK_SET) == 0 ? fread(dst, 1, len, f) : 0;
+    if (got < len) memset(dst + got, 0xFF, len - got);
+    return 0;
+}
+
+static float s_naomiGunX[2] = {320.0f, 320.0f}, s_naomiGunY[2] = {240.0f, 240.0f};
+static int s_naomiGun2;
+
+static void draw_naomi_sights(void)
+{
+    draw_sight(s_naomiGunX[0], s_naomiGunY[0], D3DCOLOR_ARGB(230, 255, 60, 60));
+    if (s_naomiGun2) draw_sight(s_naomiGunX[1], s_naomiGunY[1], D3DCOLOR_ARGB(230, 60, 140, 255));
+}
+
+static int stick8(SHORT v)
+{
+    int x = (v + 32768) >> 8;
+    return x < 0 ? 0 : x > 255 ? 255 : x;
+}
+
+static void naomi_sight_move(const XINPUT_GAMEPAD *g, int player)
+{
+    float fx = g->sThumbLX / 32767.0f, fy = g->sThumbLY / 32767.0f;
+    if (fx > -0.15f && fx < 0.15f) fx = 0;
+    if (fy > -0.15f && fy < 0.15f) fy = 0;
+    s_naomiGunX[player] += fx * (fx < 0 ? -fx : fx) * 14.0f;
+    s_naomiGunY[player] -= fy * (fy < 0 ? -fy : fy) * 14.0f;
+    if (s_naomiGunX[player] < 0) s_naomiGunX[player] = 0;
+    if (s_naomiGunX[player] > 639) s_naomiGunX[player] = 639;
+    if (s_naomiGunY[player] < 0) s_naomiGunY[player] = 0;
+    if (s_naomiGunY[player] > 479) s_naomiGunY[player] = 479;
+}
+
+static void aw_analog_of(const XINPUT_GAMEPAD *g, MaplePad *mp)
+{
+    u16 ch[4];
+    int n, k;
+    if (!s_naomiInputs || !s_naomiInputs->axes[0]) return;
+    n = naomi_input_axes(s_naomiInputs, stick8(g->sThumbLX), 255 - stick8(g->sThumbLY), stick8(g->sThumbRX),
+                         255 - stick8(g->sThumbRY), g->bRightTrigger, g->bLeftTrigger, ch, 4);
+    mp->awAnalog = 1;
+    for (k = 0; k < 4; k++) mp->aw[k] = k < n ? (u8)(ch[k] >> 8) : 0x80;
+}
+
+static void aw_extra_port(const XINPUT_GAMEPAD *g, int player, MaplePad *mp)
+{
+    ZeroMemory(mp, sizeof(*mp));
+    mp->connected = 1;
+    mp->jx = mp->jy = 128;
+    if (s_naomiInputs->flags & NAOMI_IN_GUN)
+    {
+        naomi_sight_move(g, player);
+        mp->gun = 1;
+        mp->gunX = (u16)s_naomiGunX[player];
+        mp->gunY = (u16)s_naomiGunY[player];
+        mp->gunOff = (g->wButtons & XINPUT_GAMEPAD_B) != 0;
+        if (g->bRightTrigger > 128 || (g->wButtons & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B))) mp->buttons = DC_BTN_A;
+        return;
+    }
+    aw_analog_of(g, mp);
+}
+
+static void jvs_from_pad(JvsInputs *jvs, int player, const XINPUT_GAMEPAD *g)
+{
+    static const WORD masks[NK_COUNT] = { XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
+                                          XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_LEFT_SHOULDER, 0, 0,
+                                          XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT,
+                                          XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_START };
+    const NaomiInputProfile *p = s_naomiInputs;
+    WORD b = g->wButtons;
+    u16 ch[8];
+    int k, n, gun = p && (p->flags & NAOMI_IN_GUN), useStick = 0;
+    if (player >= 4 || g_machine != MACHINE_NAOMI) return;
+    for (k = 0; k < NK_COUNT; k++)
+    {
+        int on = k == NK_RT ? g->bRightTrigger > 128 : k == NK_LT ? g->bLeftTrigger > 128 : (b & masks[k]) != 0, who;
+        u16 bits;
+        if (on && naomi_input_key(p, k, &who, &bits, NULL) && player + who < 4) jvs->player[player + who] |= bits;
+    }
+    if ((b & (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_BACK)) == XINPUT_GAMEPAD_RIGHT_THUMB) jvs->player[player] |= JVS_SERVICE;
+    jvs->coin[player] = (b & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+    if (gun)
+    {
+        int off = (b & XINPUT_GAMEPAD_B) != 0;
+        if (player >= 2) return;
+        naomi_sight_move(g, player);
+        jvs->analog[player * 2] = off ? 0 : (u16)(s_naomiGunX[player] * 65535.0f / 639.0f);
+        jvs->analog[player * 2 + 1] = off ? 0 : (u16)(s_naomiGunY[player] * 65535.0f / 479.0f);
+        if (off) jvs->player[player] |= JVS_BTN1 | JVS_BTN2;
+        return;
+    }
+    n = naomi_input_axes(p, stick8(g->sThumbLX), 255 - stick8(g->sThumbLY), stick8(g->sThumbRX), 255 - stick8(g->sThumbRY),
+                         g->bRightTrigger, g->bLeftTrigger, ch, 8);
+    for (k = 0; k < n && player * n + k < 8; k++) jvs->analog[player * n + k] = ch[k];
+    useStick = 1;
+    for (k = 0; p && k < 8 && p->axes[k]; k++)
+        if ((p->axes[k] & ~NA_INVERT) == NA_LX || (p->axes[k] & ~NA_INVERT) == NA_LY) useStick = 0;
+    if (useStick)
+    {
+        if (g->sThumbLX < -16000) jvs->player[player] |= JVS_LEFT;
+        if (g->sThumbLX > 16000) jvs->player[player] |= JVS_RIGHT;
+        if (g->sThumbLY > 16000) jvs->player[player] |= JVS_UP;
+        if (g->sThumbLY < -16000) jvs->player[player] |= JVS_DOWN;
+    }
+}
+
+static void naomi_nvram_paths(const char *name)
+{
+    char file[48], d[64];
+    xb_fs_data_dir(d, sizeof(d), "saves");
+    _snprintf(file, sizeof(file), "%.32s.sram", name);
+    file[sizeof(file) - 1] = 0;
+    xb_fs_data_path(s_naomiSram, sizeof(s_naomiSram), "saves\\naomi", file);
+    _snprintf(file, sizeof(file), "%.32s.eeprom", name);
+    file[sizeof(file) - 1] = 0;
+    xb_fs_data_path(s_naomiEeprom, sizeof(s_naomiEeprom), "saves\\naomi", file);
+    _snprintf(file, sizeof(file), "%.32s.main", name);
+    file[sizeof(file) - 1] = 0;
+    xb_fs_data_path(s_naomiMain, sizeof(s_naomiMain), "saves\\naomi", file);
+    _snprintf(file, sizeof(file), "%.32s.cart", name);
+    file[sizeof(file) - 1] = 0;
+    xb_fs_data_path(s_naomiCart, sizeof(s_naomiCart), "saves\\naomi", file);
+    _snprintf(file, sizeof(file), "%.32s.coin", name);
+    file[sizeof(file) - 1] = 0;
+    xb_fs_data_path(s_naomiCoin, sizeof(s_naomiCoin), "saves\\naomi", file);
+}
+
+static int read_exact(const char *path, u8 *out, u32 size)
+{
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD got = 0;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    ReadFile(h, out, size, &got, NULL);
+    CloseHandle(h);
+    return got == size;
+}
+
+static int write_file_safe(const char *path, const void *data, u32 size)
+{
+    char tmp[CONFIG_PATH_MAX + 4];
+    HANDLE h;
+    DWORD put = 0;
+    _snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    tmp[sizeof(tmp) - 1] = 0;
+    h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    WriteFile(h, data, size, &put, NULL);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    if (put != size)
+    {
+        DeleteFileA(tmp);
+        return -1;
+    }
+    DeleteFileA(path);
+    return MoveFileA(tmp, path) ? 0 : -1;
+}
+
+static void naomi_eeprom_load(const u8 *gameDefault)
+{
+    HANDLE h = CreateFileA(s_naomiEeprom, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    u8 data[MIE_EEPROM_SIZE];
+    DWORD got = 0;
+    memset(data, 0, sizeof(data));
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        ReadFile(h, data, sizeof(data), &got, NULL);
+        CloseHandle(h);
+    }
+    if (got != sizeof(data))
+    {
+        if (gameDefault) memcpy(data, gameDefault, sizeof(data));
+        else memset(data, 0, sizeof(data));
+    }
+    memcpy(mie_eeprom(), data, sizeof(data));
+    mie_eeprom_take_dirty();
+}
+
+static void naomi_free_play(int on)
+{
+    u8 settings[16], kept;
+    if (on)
+    {
+        mie_eeprom_settings(settings);
+        if (settings[7] != MIE_COIN_FREE_PLAY && !read_exact(s_naomiCoin, &kept, 1))
+            write_file_safe(s_naomiCoin, &settings[7], 1);
+        if (mie_eeprom_free_play()) LOG_INFO("[emu] NAOMI settings: free play");
+        return;
+    }
+    if (!read_exact(s_naomiCoin, &kept, 1)) return;
+    if (kept < MIE_COIN_FREE_PLAY && mie_eeprom_set_coin(kept))
+    {
+        if (write_file_safe(s_naomiEeprom, mie_eeprom(), MIE_EEPROM_SIZE) != 0) return;
+        mie_eeprom_take_dirty();
+        LOG_INFO("[emu] NAOMI settings: coin setting %d back (freeplay=0)", kept + 1);
+    }
+    DeleteFileA(s_naomiCoin);
+}
+
+static void naomi_nvram_save(void)
+{
+    if (g_machine == MACHINE_ATOMISWAVE && s_naomiSram[0])
+    {
+        int bios = aw_bios_take_dirty(), sram = aw_sram_take_dirty();
+        if (bios || sram)
+        {
+            u8 *nv = (u8 *)malloc(DC_AW_NV_SIZE);
+            if (nv)
+            {
+                dc_aw_nv_export(nv);
+                if (write_file_safe(s_naomiSram, nv, DC_AW_NV_SIZE) != 0) LOG_ERROR("[emu] cannot write %s", s_naomiSram);
+                free(nv);
+            }
+        }
+        return;
+    }
+    if (g_machine != MACHINE_NAOMI || !s_naomiSram[0]) return;
+    if (naomi_sram_take_dirty())
+    {
+        u8 sram[NAOMI_SRAM_SIZE];
+        naomi_sram_export(sram);
+        if (write_file_safe(s_naomiSram, sram, sizeof(sram)) != 0) LOG_ERROR("[emu] cannot write %s", s_naomiSram);
+    }
+    if (mie_eeprom_take_dirty() && write_file_safe(s_naomiEeprom, mie_eeprom(), MIE_EEPROM_SIZE) != 0)
+        LOG_ERROR("[emu] cannot write %s", s_naomiEeprom);
+    if (naomi_main_eeprom_take_dirty())
+    {
+        u8 main[128];
+        naomi_main_eeprom_export(main);
+        if (write_file_safe(s_naomiMain, main, sizeof(main)) != 0) LOG_ERROR("[emu] cannot write %s", s_naomiMain);
+    }
+    if (naomi_cart_eeprom_take_dirty())
+    {
+        u8 cart[132];
+        naomi_cart_eeprom_export(cart);
+        if (write_file_safe(s_naomiCart, cart, sizeof(cart)) != 0) LOG_ERROR("[emu] cannot write %s", s_naomiCart);
+    }
 }
 
 static void vmu_save(void)
@@ -1184,8 +1540,13 @@ static void ach_menu(IDirect3DDevice9 *dev, const Config *cfg, Screen *screen)
     XbRaListEnd();
 }
 
-enum { P_RESUME = 1, P_SAVE_STATE, P_LOAD_STATE, P_SLOT, P_DISC, P_CHEATS, P_ACH, P_SETTINGS, P_RESET, P_LIST, P_QUIT };
+enum { P_RESUME = 1, P_SAVE_STATE, P_LOAD_STATE, P_SLOT, P_DISC, P_CHEATS, P_ACH, P_SETTINGS, P_RESET, P_LIST, P_QUIT,
+       P_COIN, P_SERVICE, P_TEST };
 enum { PAUSE_RESUME, PAUSE_RESET, PAUSE_LIST, PAUSE_QUIT, PAUSE_LOADED };
+
+enum { NAOMI_PULSE_COIN, NAOMI_PULSE_SERVICE, NAOMI_PULSE_TEST };
+#define NAOMI_PULSE_FIELDS 8
+static int s_naomiPulse[3];
 
 static int disc_menu(IDirect3DDevice9 *dev, DiscSet *set, Screen *screen)
 {
@@ -1242,6 +1603,12 @@ static void pause_build(UiMenu *m, const char *gameFolder, const DiscSet *discs,
     char value[96];
     UiMenuClear(m, Tr(T_PAUSED), Tr(T_FOOT_PAUSED));
     UiMenuAdd(m, P_RESUME, Tr(T_RESUME), NULL);
+    if (g_machine != MACHINE_DREAMCAST)
+    {
+        UiMenuAdd(m, P_COIN, Tr(T_NAOMI_COIN), NULL);
+        UiMenuAdd(m, P_SERVICE, Tr(T_NAOMI_SERVICE), NULL);
+        UiMenuAdd(m, P_TEST, Tr(T_NAOMI_TEST), NULL);
+    }
     UiMenuAdd(m, P_SAVE_STATE, Tr(T_SAVE_STATE), NULL);
     UiMenuAdd(m, P_LOAD_STATE, Tr(T_LOAD_STATE), state_exists(gameFolder, s_lastSlot) ? NULL : Tr(T_EMPTY));
     _snprintf(value, sizeof(value), "< %d \xC2\xB7 %s >", s_lastSlot, Tr(state_exists(gameFolder, s_lastSlot) ? T_SAVED : T_EMPTY));
@@ -1310,6 +1677,11 @@ static int pause_menu(IDirect3DDevice9 *dev, Config *cfg, const char *gameFolder
             switch (UiMenuSelected(&m))
             {
             case P_RESUME: return PAUSE_RESUME;
+            case P_COIN:
+            case P_SERVICE:
+            case P_TEST:
+                s_naomiPulse[UiMenuSelected(&m) - P_COIN] = NAOMI_PULSE_FIELDS;
+                return PAUSE_RESUME;
             case P_RESET: return PAUSE_RESET;
             case P_SAVE_STATE:
             case P_LOAD_STATE:
@@ -1377,7 +1749,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     double cpuLoad = 0;
     u64 cyclesAtT0;
     u32 frames = 0, fpsFrames = 0, seconds = 0;
-    int skipPresent = 0, skippedLast = 0;
+    int skipPresent = 0, skippedLast = 0, presentPending = 0;
     int audioThread = 0;
     int slowCpuWhenBehind = 0;
     int slowCpuClimb = 0;
@@ -1393,12 +1765,60 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     Screen screen;
     DiscInfo info;
     int gameSoundLag = 0;
+    NaomiSet naomiSet;
+    int naomiIndex = -1;
+    char dumpImage[CONFIG_PATH_MAX];
+    NaomiDefaults dumpDefaults;
 
     s_dev = dev;
+    s_naomiInputs = NULL;
+    s_arcadeTitle[0] = s_arcadeSet[0] = 0;
     gameFolder[0] = 0;
     memset(&discs, 0, sizeof(discs));
     memset(&info, 0, sizeof(info));
-    if (entry && entry[0])
+    if (entry && entry[0]) naomiIndex = XbNaomiSetOf(entry, &naomiSet);
+    dumpImage[0] = 0;
+    if (naomiIndex == XB_NAOMI_DUMP)
+    {
+        u32 dumpSize = 0;
+        int set = -1, r;
+        NaomiSet known;
+        FILE *f;
+        r = NaomiPrepare(dev, naomiIndex, entry, cfg.biosDir, dumpImage, sizeof(dumpImage), &dumpDefaults, error, sizeof(error));
+        if (r == 0) return XB_EMU_TO_LIST;
+        if (r < 0)
+        {
+            message(dev, Tr(T_CANNOT_UNPACK), error);
+            return XB_EMU_ERROR;
+        }
+        XbNaomiDumpInfo(&dumpSize, &set);
+        if (set >= 0 && naomi_table_set(set, &known) == 0)
+        {
+            naomiSet.name = known.name;
+            naomiSet.title = known.title;
+            naomiSet.flags = known.flags & ~(NAOMI_SET_KEY | NAOMI_SET_NO_5881 | NAOMI_SET_ID);
+            naomiSet.parent = known.parent;
+        }
+        else if ((f = fopen(dumpImage, "rb")) != NULL)
+        {
+            if (fseek(f, 0x42B, SEEK_SET) == 0 && fgetc(f) == 2) naomiSet.flags |= 3 << 4;
+            fclose(f);
+        }
+        naomiSet.regionSize = dumpSize;
+        naomiSet.board = NAOMI_BOARD_ROM;
+    }
+    if (naomiIndex >= 0)
+    {
+        disc = NULL;
+        _snprintf(gameFolder, sizeof(gameFolder), "%s", naomiSet.name);
+        gameFolder[sizeof(gameFolder) - 1] = 0;
+        _snprintf(info.title, sizeof(info.title), "%s", naomiSet.title);
+        info.title[sizeof(info.title) - 1] = 0;
+        SettingsPaths(gameFolder, NULL, gamePath, sizeof(gamePath));
+        SettingsLoad(&cfg, gamePath);
+        LOG_INFO("[emu] NAOMI %s (%s), board %d, %u MB", naomiSet.title, naomiSet.name, naomiSet.board, naomiSet.regionSize >> 20);
+    }
+    else if (entry && entry[0])
     {
         int r = ArchivePrepare(dev, entry, image, sizeof(image), error, sizeof(error), NULL, NULL);
         if (r == 0) return XB_EMU_TO_LIST;
@@ -1424,19 +1844,34 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         g_pvr_gun_hpos = cfg.gunHpos > 0 ? cfg.gunHpos : 286;
     }
     g_sh4_tmu_poll_skip = 1;
+    g_sh4_tmu_work_pr = 0;
     g_sh4_jit_wce_msg_poll = 0;
     g_mmu_sq_only_ok = cfg.mmuSq == 1;
     {
-        extern int g_xb_exact_depth;
+        extern int g_xb_exact_depth, g_xb_clip_margins;
         g_xb_exact_depth = cfg.exactDepth == 1;
+        g_xb_clip_margins = 0;
     }
     {
         extern int g_xb_pvr_late_wait;
-        g_xb_pvr_late_wait = cfg.renderWait == 1;
+        g_xb_pvr_late_wait = cfg.renderWait ? cfg.renderWait == 1 : naomiIndex >= 0 && late_render_wait_of(naomiSet.name);
+    }
+    s_presentLate = cfg.renderOverlap ? cfg.renderOverlap == 1 : naomiIndex >= 0 && present_late_of(naomiSet.name);
+    {
+        extern int g_xb_pvr_queue2;
+        g_xb_pvr_queue2 = s_presentLate;
     }
     {
         extern int g_xb_fb_readback;
         g_xb_fb_readback = cfg.fbReadback == 1;
+    }
+    g_ta_trans_always_last = 0;
+    g_sh4_jit_countdown_skip = cfg.countdown != 2;
+    g_sh4_jit_countdown_pc = 0;
+    maple_set_keyboard_port(cfg.keyboard >= 1 && cfg.keyboard <= 4 && naomiIndex < 0 ? cfg.keyboard - 1 : -1);
+    {
+        extern int g_xb_pal_shader;
+        g_xb_pal_shader = cfg.palShader == 1;
     }
     if (disc && disc[0] && disc_info_read_file(disc, &info) == 0)
     {
@@ -1451,6 +1886,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         g_sh4_jit_countdown_skip = cfg.countdown != 2;
         g_sh4_jit_countdown_pc = countdown_loop_of(info.product);
         g_sh4_tmu_poll_skip = !no_tmu_poll_skip_of(info.product);
+        g_sh4_tmu_work_pr = tmu_work_pr_of(info.product);
         g_sh4_jit_wce_msg_poll = wce_msg_poll_of(info.product);
         wince = disc_info_uses_wince(disc, &info);
         slowCpuWhenBehind = slow_cpu_when_behind_of(&info, wince);
@@ -1468,12 +1904,21 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             g_xb_exact_depth = cfg.exactDepth ? cfg.exactDepth == 1 : exact_depth_of(info.product);
         }
         {
+            extern int g_xb_clip_margins;
+            g_xb_clip_margins = clip_margins_of(info.product);
+        }
+        {
             extern int g_xb_pal_shader;
             g_xb_pal_shader = cfg.palShader ? cfg.palShader == 1 : pal_shader_of(info.product);
         }
         {
             extern int g_xb_pvr_late_wait;
             g_xb_pvr_late_wait = cfg.renderWait ? cfg.renderWait == 1 : late_render_wait_of(info.product);
+        }
+        s_presentLate = cfg.renderOverlap ? cfg.renderOverlap == 1 : present_late_of(info.product);
+        {
+            extern int g_xb_pvr_queue2;
+            g_xb_pvr_queue2 = s_presentLate;
         }
         {
             extern int g_xb_fb_readback;
@@ -1496,6 +1941,12 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             cfg.lightGun = 1;
             LOG_INFO("[emu] light gun on port %c", 'A' + gunPort);
         }
+    }
+    if (dc_set_machine(naomiIndex >= 0 && naomiIndex != XB_NAOMI_DUMP && (naomiSet.flags & NAOMI_SET_ATOMISWAVE) ? MACHINE_ATOMISWAVE
+                       : cfg.machine == 1 || naomiIndex >= 0 ? MACHINE_NAOMI : MACHINE_DREAMCAST) < 0)
+    {
+        message(dev, Tr(T_OUT_OF_MEMORY), Tr(T_OUT_OF_MEMORY_TEXT));
+        return XB_EMU_ERROR;
     }
     if (!s_initDone)
     {
@@ -1560,6 +2011,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         extern int g_xb_orient;
         g_xb_orient = rotateConv && rotate_auto(&cfg);
     }
+    if (naomiIndex >= 0 && rotate_auto(&cfg)) g_xb_auto_rotate = NAOMI_SET_ROTATE(naomiSet.flags) * 90;
     dc_set_cpu_percent(cfg.sh4Clock > 0 ? cfg.sh4Clock : 100);
     {
         extern int g_xb_trans_sort, g_xb_mod_vols, g_xb_trans_depth, g_xb_fog;
@@ -1587,47 +2039,224 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     audioThread = xb_audio_start_thread(aica_audio_read, aica_audio_available, cfg.audioStretch);
     dc_set_slice(cfg.slice);
     arm7_jit_enable(cfg.armJit);
-    xb_fs_join(boot, sizeof(boot), cfg.biosDir, "dc_boot.bin");
-    xb_fs_join(flash, sizeof(flash), cfg.biosDir, "dc_flash.bin");
-    useReal = cfg.biosMode == BIOS_REAL || (cfg.biosMode == BIOS_AUTO && xb_fs_exists(boot) && xb_fs_exists(flash));
-    if (useReal && dc_load_bios(boot, flash, error, sizeof(error)) != 0)
+    if (g_machine == MACHINE_ATOMISWAVE)
     {
-        LOG_ERROR("[emu] %s", error);
-        message(dev, Tr(T_BIOS_MISSING), error);
-        return XB_EMU_ERROR;
-    }
-    if (useReal && disc && disc[0])
-    {
-        int region = cfg.region;
-        if (region < 0)
+        char cartImage[CONFIG_PATH_MAX], file[48];
+        NaomiDefaults defaults;
+        u8 head[16];
+        int r, key, i;
+        xb_fs_join(boot, sizeof(boot), cfg.biosDir, "awbios.zip");
+        naomi_nvram_paths(naomiSet.name);
+        _snprintf(file, sizeof(file), "%.32s.awnv", naomiSet.name);
+        file[sizeof(file) - 1] = 0;
+        xb_fs_data_path(s_naomiSram, sizeof(s_naomiSram), "saves\\naomi", file);
+        if (!xb_fs_exists(boot)) dc_use_hle_arcade_bios(NAOMI_REGION_EXPORT, s_naomiSram);
+        else if (dc_load_aw_bios(boot, s_naomiSram, error, sizeof(error)) != 0)
         {
-            DiscInfo di;
-            region = disc_info_read_file(disc, &di) == 0 ? disc_info_console_region(&di) : -1;
-        }
-        flash_set_region(region);
-        modem_set_japan(region == 0);
-        LOG_INFO("[emu] Sega BIOS, console region %d", region);
-    }
-    if (!useReal)
-    {
-        if (!disc || !disc[0])
-        {
-            message(dev, Tr(T_NO_DISC), Tr(T_NO_DISC_TEXT));
+            LOG_ERROR("[emu] %s", error);
+            message(dev, Tr(T_BIOS_MISSING), error);
             return XB_EMU_ERROR;
         }
-        int region = cfg.region, language = HLE_LANG_ENGLISH;
-        const char *ui = LangCode(LangGet());
-        if (region < 0)
+        aw_bios_take_dirty();
+        aw_sram_take_dirty();
+        memset(s_naomiPulse, 0, sizeof(s_naomiPulse));
+        disc = NULL;
+        if (s_naomiImage)
         {
-            DiscInfo di;
-            region = disc_info_read_file(disc, &di) == 0 ? disc_info_console_region(&di) : HLE_REGION_USA;
+            naomi_cart_insert(NULL, 0, 0);
+            fclose(s_naomiImage);
+            s_naomiImage = NULL;
         }
-        if (region == HLE_REGION_JAPAN) language = HLE_LANG_JAPANESE;
-        else if (!strcmp(ui, "de")) language = HLE_LANG_GERMAN;
-        else if (!strcmp(ui, "fr")) language = HLE_LANG_FRENCH;
-        else if (!strcmp(ui, "es")) language = HLE_LANG_SPANISH;
-        modem_set_japan(region == HLE_REGION_JAPAN);
-        dc_use_hle_bios(region, language);
+        naomi_set_game(naomiSet.name);
+        {
+            NaomiSet parent;
+            const char *parentName = NULL;
+            if (naomiSet.parent >= 0 && naomi_table_set(naomiSet.parent, &parent) == 0) parentName = parent.name;
+            s_naomiInputs = naomi_input_profile(naomiSet.name, parentName);
+            if (s_naomiInputs) LOG_INFO("[emu] Atomiswave controls: %s", s_naomiInputs->sets);
+        }
+        r = NaomiPrepare(dev, naomiIndex, entry, cfg.biosDir, cartImage, sizeof(cartImage), &defaults, error, sizeof(error));
+        if (r == 0) return XB_EMU_TO_LIST;
+        if (r < 0 || !(s_naomiImage = fopen(cartImage, "rb")) ||
+            naomi_cart_insert_reader(naomi_image_read, s_naomiImage, naomiSet.regionSize, naomiSet.board) != 0)
+        {
+            if (r > 0) _snprintf(error, sizeof(error), "%s", cartImage);
+            error[sizeof(error) - 1] = 0;
+            if (s_naomiImage) fclose(s_naomiImage);
+            s_naomiImage = NULL;
+            message(dev, Tr(T_CANNOT_UNPACK), error);
+            return XB_EMU_ERROR;
+        }
+        for (i = 0; i < 8; i++)
+        {
+            u16 w = naomi_cart_word((u32)i);
+            head[i * 2] = (u8)w;
+            head[i * 2 + 1] = (u8)(w >> 8);
+        }
+        key = aw_find_key(head);
+        if (key < 0)
+        {
+            _snprintf(error, sizeof(error), "%s: no Atomiswave key fits its header", naomiSet.name);
+            error[sizeof(error) - 1] = 0;
+            message(dev, Tr(T_CANNOT_UNPACK), error);
+            return XB_EMU_ERROR;
+        }
+        aw_cart_start((u8)key);
+        LOG_INFO("[emu] Atomiswave %s (%s), key %02X", naomiSet.name, naomiSet.title, key);
+        aw_cart_title(s_arcadeTitle);
+        _snprintf(s_arcadeSet, sizeof(s_arcadeSet), "%s", naomiSet.name);
+        s_arcadeSet[sizeof(s_arcadeSet) - 1] = 0;
+        g_xb_widescreen = wide_mode_of(&cfg, &info);
+        if (wide_patch_active()) LOG_INFO("[emu] Atomiswave 16:9 patch for %s", s_arcadeTitle);
+    }
+    else if (g_machine == MACHINE_NAOMI)
+    {
+        int region = cfg.region == 0 ? NAOMI_REGION_JAPAN : cfg.region == 1 ? NAOMI_REGION_USA : NAOMI_REGION_EXPORT;
+        int hleBios;
+        xb_fs_join(boot, sizeof(boot), cfg.biosDir, "naomi.zip");
+        naomi_nvram_paths(naomiIndex >= 0 ? naomiSet.name : "naomi");
+        hleBios = !xb_fs_exists(boot) && naomiIndex >= 0;
+        if (hleBios) dc_use_hle_arcade_bios(region, s_naomiSram);
+        else if (dc_load_naomi_bios(boot, region, s_naomiSram, error, sizeof(error)) != 0)
+        {
+            LOG_ERROR("[emu] %s", error);
+            message(dev, Tr(T_BIOS_MISSING), error);
+            return XB_EMU_ERROR;
+        }
+        memset(s_naomiPulse, 0, sizeof(s_naomiPulse));
+        {
+            NaomiSet parent;
+            const char *parentName = NULL;
+            if (naomiIndex >= 0 && naomiSet.parent >= 0 && naomi_table_set(naomiSet.parent, &parent) == 0) parentName = parent.name;
+            s_naomiInputs = naomiIndex >= 0 ? naomi_input_profile(naomiSet.name, parentName) : NULL;
+            mie_set_board(s_naomiInputs ? s_naomiInputs->flags & (NAOMI_IN_4P | NAOMI_IN_NO_ANALOG) : 0);
+            if (s_naomiInputs) LOG_INFO("[emu] NAOMI controls: %s", s_naomiInputs->sets);
+        }
+        naomi_eeprom_load(s_naomiInputs ? s_naomiInputs->eeprom : NULL);
+        naomi_free_play(cfg.freePlay);
+        disc = NULL;
+        if (s_naomiImage)
+        {
+            naomi_cart_insert(NULL, 0, 0);
+            fclose(s_naomiImage);
+            s_naomiImage = NULL;
+        }
+        naomi_set_game(naomiIndex >= 0 ? naomiSet.name : "");
+        if (naomiIndex >= 0)
+        {
+            char cartImage[CONFIG_PATH_MAX];
+            NaomiDefaults defaults;
+            u8 data[132];
+            int r = 1;
+            if (naomiIndex == XB_NAOMI_DUMP)
+            {
+                _snprintf(cartImage, sizeof(cartImage), "%s", dumpImage);
+                cartImage[sizeof(cartImage) - 1] = 0;
+                defaults = dumpDefaults;
+            }
+            else r = NaomiPrepare(dev, naomiIndex, entry, cfg.biosDir, cartImage, sizeof(cartImage), &defaults, error, sizeof(error));
+            if (r == 0) return XB_EMU_TO_LIST;
+            if (r > 0 && naomiSet.board == NAOMI_BOARD_GDROM && (s_naomiImage = fopen(cartImage, "rb")) != NULL)
+            {
+                long n = fseek(s_naomiImage, 0, SEEK_END) == 0 ? ftell(s_naomiImage) : 0;
+                naomiSet.regionSize = n > 0 ? (u32)n : 0;
+                fclose(s_naomiImage);
+                s_naomiImage = NULL;
+            }
+            if (r < 0 || !(s_naomiImage = fopen(cartImage, "rb")) ||
+                naomi_cart_insert_reader(naomi_image_read, s_naomiImage, naomiSet.regionSize, naomiSet.board) != 0)
+            {
+                if (r > 0) _snprintf(error, sizeof(error), "%s", cartImage);
+                error[sizeof(error) - 1] = 0;
+                if (s_naomiImage) fclose(s_naomiImage);
+                s_naomiImage = NULL;
+                message(dev, Tr(T_CANNOT_UNPACK), error);
+                return XB_EMU_ERROR;
+            }
+            if (naomiSet.flags & NAOMI_SET_KEY) naomi_cart_set_key(naomiSet.key);
+            if (naomiSet.board == NAOMI_BOARD_M4 && defaults.hasM4Key) naomi_cart_set_key(defaults.m4Key);
+            if (naomiSet.flags & NAOMI_SET_ID) naomi_cart_set_id(naomiSet.id);
+            NaomiHeaderInfo hdr;
+            if (naomi_cart_header(&hdr) == 0)
+            {
+                _snprintf(s_arcadeTitle, sizeof(s_arcadeTitle), "%s", hdr.title);
+                s_arcadeTitle[sizeof(s_arcadeTitle) - 1] = 0;
+                _snprintf(s_arcadeSet, sizeof(s_arcadeSet), "%s", naomiSet.name);
+                s_arcadeSet[sizeof(s_arcadeSet) - 1] = 0;
+                g_xb_widescreen = wide_mode_of(&cfg, &info);
+                if (wide_patch_active()) LOG_INFO("[emu] NAOMI 16:9 patch for %s", s_arcadeTitle);
+                int want = dc_naomi_region_for(region, hdr.regions);
+                if (mie_eeprom_cabinet(hdr.vertical, hdr.players))
+                    LOG_INFO("[emu] NAOMI settings: cabinet from the header (orientation %d, players %02X)", hdr.vertical, hdr.players);
+                if (want != region && hleBios) hle_arcade_install(want);
+                else if (want != region)
+                {
+                    LOG_INFO("[emu] NAOMI header regions %02X: BIOS region %d instead of %d", hdr.regions, want, region);
+                    if (dc_load_naomi_bios(boot, want, s_naomiSram, error, sizeof(error)) != 0)
+                    {
+                        LOG_ERROR("[emu] %s", error);
+                        message(dev, Tr(T_BIOS_MISSING), error);
+                        return XB_EMU_ERROR;
+                    }
+                }
+            }
+            if (read_exact(s_naomiMain, data, 128)) naomi_main_eeprom_set(data);
+            else if (defaults.hasMainEeprom) naomi_main_eeprom_set(defaults.mainEeprom);
+            else
+            {
+                memset(data, 0, 128);
+                naomi_main_eeprom_set(data);
+            }
+            if (read_exact(s_naomiCart, data, 132)) naomi_cart_eeprom_set(data);
+            else if (defaults.hasCartEeprom) naomi_cart_eeprom_set(defaults.cartEeprom);
+            naomi_main_eeprom_take_dirty();
+            naomi_cart_eeprom_take_dirty();
+        }
+    }
+    else
+    {
+        xb_fs_join(boot, sizeof(boot), cfg.biosDir, "dc_boot.bin");
+        xb_fs_join(flash, sizeof(flash), cfg.biosDir, "dc_flash.bin");
+        useReal = cfg.biosMode == BIOS_REAL || (cfg.biosMode == BIOS_AUTO && xb_fs_exists(boot) && xb_fs_exists(flash));
+        if (useReal && dc_load_bios(boot, flash, error, sizeof(error)) != 0)
+        {
+            LOG_ERROR("[emu] %s", error);
+            message(dev, Tr(T_BIOS_MISSING), error);
+            return XB_EMU_ERROR;
+        }
+        if (useReal && disc && disc[0])
+        {
+            int region = cfg.region;
+            if (region < 0)
+            {
+                DiscInfo di;
+                region = disc_info_read_file(disc, &di) == 0 ? disc_info_console_region(&di) : -1;
+            }
+            flash_set_region(region);
+            modem_set_japan(region == 0);
+            LOG_INFO("[emu] Sega BIOS, console region %d", region);
+        }
+        if (!useReal)
+        {
+            if (!disc || !disc[0])
+            {
+                message(dev, Tr(T_NO_DISC), Tr(T_NO_DISC_TEXT));
+                return XB_EMU_ERROR;
+            }
+            int region = cfg.region, language = HLE_LANG_ENGLISH;
+            const char *ui = LangCode(LangGet());
+            if (region < 0)
+            {
+                DiscInfo di;
+                region = disc_info_read_file(disc, &di) == 0 ? disc_info_console_region(&di) : HLE_REGION_USA;
+            }
+            if (region == HLE_REGION_JAPAN) language = HLE_LANG_JAPANESE;
+            else if (!strcmp(ui, "de")) language = HLE_LANG_GERMAN;
+            else if (!strcmp(ui, "fr")) language = HLE_LANG_FRENCH;
+            else if (!strcmp(ui, "es")) language = HLE_LANG_SPANISH;
+            modem_set_japan(region == HLE_REGION_JAPAN);
+            dc_use_hle_bios(region, language);
+        }
     }
     disc_set_read_ahead(3);
     if (dc_insert_disc(disc) != 0)
@@ -1668,6 +2297,10 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         MaplePad mp;
         IDirect3DTexture9 *tex = NULL;
         int w = 0, h = 0, openMenu = 0;
+        JvsInputs jvs;
+        int naomiTest = 0, k;
+        memset(&jvs, 0, sizeof(jvs));
+        for (k = 0; k < 8; k++) jvs.analog[k] = 0x8000;
 
         ZeroMemory(&pad, sizeof(pad));
         if (XbPadGet(0, &pad) == ERROR_SUCCESS)
@@ -1677,6 +2310,11 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             if (b & XINPUT_GAMEPAD_BACK)
             {
                 if (!backDown) backDown = GetTickCount();
+                if (g_machine != MACHINE_DREAMCAST && (b & XINPUT_GAMEPAD_RIGHT_THUMB))
+                {
+                    naomiTest = 1;
+                    backUsed = 1;
+                }
                 if (!backUsed && GetTickCount() - backDown >= BACK_MENU_MS && !(s_osdAt && GetTickCount() - s_osdAt < OSD_MS))
                     osd("%s", Tr(T_KEEP_HOLDING));
                 if (!backUsed && GetTickCount() - backDown >= BACK_LIST_MS)
@@ -1730,6 +2368,15 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
                 backUsed = 0;
             }
             pad.Gamepad.wButtons &= ~XINPUT_GAMEPAD_BACK;
+        }
+        else
+        {
+            ZeroMemory(&pad, sizeof(pad));
+            prevButtons = 0;
+            backDown = 0;
+            backUsed = 0;
+        }
+        {
             if (cfg.lightGun && gunPort)
             {
                 gun_from_xinput(&pad.Gamepad, &mp);
@@ -1740,10 +2387,20 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
                 gun_from_xinput(&pad.Gamepad, &mp);
             else
                 pad_from_xinput(&pad.Gamepad, &mp, &cfg, 0);
+            if (g_machine == MACHINE_ATOMISWAVE)
+            {
+                aw_pad_fix(&pad.Gamepad, &mp, 0);
+                aw_analog_of(&pad.Gamepad, &mp);
+                if (naomiTest) mp.buttons |= AW_BTN_TEST;
+            }
             maple_set_pad(maple_controller1_port(), &mp);
+            jvs_from_pad(&jvs, 0, &pad.Gamepad);
         }
         {
             DWORD port;
+            XINPUT_GAMEPAD pad2;
+            int havePad2 = 0;
+            ZeroMemory(&pad2, sizeof(pad2));
             for (port = 1; port < 4; port++)
             {
                 XINPUT_STATE other;
@@ -1762,13 +2419,64 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
                 ZeroMemory(&other, sizeof(other));
                 if (XbPadGet(port, &other) == ERROR_SUCCESS)
                 {
+                    if (port == 1) s_naomiGun2 = 1;
                     other.Gamepad.wButtons &= ~XINPUT_GAMEPAD_BACK;
+                    if (port == 1)
+                    {
+                        pad2 = other.Gamepad;
+                        havePad2 = 1;
+                    }
                     pad_from_xinput(&other.Gamepad, &mp, &cfg, (int)port);
+                    if (g_machine == MACHINE_ATOMISWAVE)
+                    {
+                        aw_pad_fix(&other.Gamepad, &mp, (int)port);
+                        aw_analog_of(&other.Gamepad, &mp);
+                    }
                 }
                 else
+                {
+                    if (port == 1) s_naomiGun2 = 0;
                     ZeroMemory(&mp, sizeof(mp));
+                }
                 maple_set_pad((int)port, &mp);
+                if (port == 1 || (s_naomiInputs && (s_naomiInputs->flags & NAOMI_IN_4P)))
+                    jvs_from_pad(&jvs, (int)port, &other.Gamepad);
             }
+            if (g_machine == MACHINE_ATOMISWAVE && s_naomiInputs && ((s_naomiInputs->flags & NAOMI_IN_GUN) || s_naomiInputs->axes[0]))
+            {
+                aw_extra_port(&pad.Gamepad, 0, &mp);
+                maple_set_pad(2, &mp);
+                aw_extra_port(&pad2, 1, &mp);
+                if (!havePad2 && mp.gun) mp.gunOff = 1;
+                maple_set_pad(3, &mp);
+            }
+        }
+        if (g_machine == MACHINE_ATOMISWAVE)
+        {
+            if (s_naomiPulse[NAOMI_PULSE_COIN] > 0) s_awCoins |= 1;
+            if (s_naomiPulse[NAOMI_PULSE_SERVICE] > 0 || s_naomiPulse[NAOMI_PULSE_TEST] > 0)
+            {
+                MaplePad p1;
+                ZeroMemory(&p1, sizeof(p1));
+                p1.connected = 1;
+                p1.jx = p1.jy = 128;
+                p1.buttons = s_naomiPulse[NAOMI_PULSE_SERVICE] > 0 ? AW_BTN_SERVICE : AW_BTN_TEST;
+                maple_set_pad(0, &p1);
+            }
+            for (k = 0; k < 3; k++)
+                if (s_naomiPulse[k] > 0) s_naomiPulse[k]--;
+            aw_set_coins(s_awCoins);
+            s_awCoins = 0;
+        }
+        if (g_machine == MACHINE_NAOMI)
+        {
+            if (s_naomiPulse[NAOMI_PULSE_COIN] > 0) jvs.coin[0] = 1;
+            if (s_naomiPulse[NAOMI_PULSE_SERVICE] > 0) jvs.player[0] |= JVS_SERVICE;
+            if (s_naomiPulse[NAOMI_PULSE_TEST] > 0) naomiTest = 1;
+            for (k = 0; k < 3; k++)
+                if (s_naomiPulse[k] > 0) s_naomiPulse[k]--;
+            jvs.test = naomiTest;
+            mie_set_inputs(&jvs);
         }
         if (maple_keyboard_port() >= 0) keyboard_update(&cfg);
         rumble_update(&cfg);
@@ -1811,6 +2519,54 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             continue;
         }
 
+        auto present_field = [&]()
+        {
+            xb_pvr_sync();
+            tex = cfg.gpuDisplay ? xb_pvr_display() : NULL;
+            if (!s_fb) s_fb = (u32 *)malloc(FB_MAX_W * FB_MAX_H * sizeof(u32));
+            if (!tex && s_fb && pvr_read_framebuffer(s_fb, &w, &h) && w > 0 && h > 0) tex = upload(dev, w, h);
+            screen.tex = tex;
+            XbRaBadgesPump(dev);
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
+            UiBegin(dev);
+            if (tex) draw_picture(dev, tex, &cfg);
+            if (tex && cfg.lightGun) draw_gun_sight();
+            if (tex && (g_machine == MACHINE_NAOMI || g_machine == MACHINE_ATOMISWAVE) && s_naomiInputs && (s_naomiInputs->flags & NAOMI_IN_GUN))
+                draw_naomi_sights();
+            if (cfg.showFps)
+            {
+                char badge[192];
+                int n = _snprintf(badge, sizeof(badge), "%.1f FPS", fps);
+                if (cfg.showFps >= 2 && n > 0)
+                {
+                    char sp[48], res[48];
+                    _snprintf(sp, sizeof(sp) - 1, Tr(T_SPEED_PCT), speed > 0 ? (int)(speed + 0.5) : 0);
+                    sp[sizeof(sp) - 1] = 0;
+                    shown_resolution(res, sizeof(res), screen.tex, &cfg);
+                    n += _snprintf(badge + n, sizeof(badge) - n, "\n%s\n%s", sp, res);
+                }
+                if (cfg.showFps >= 3 && n > 0 && n < (int)sizeof(badge))
+                {
+                    MEMORYSTATUS mem;
+                    GlobalMemoryStatus(&mem);
+                    _snprintf(badge + n, sizeof(badge) - n, "\nCPU %d%%\nRAM %u MB", (int)(cpuLoad * 100 + 0.5),
+                              (unsigned)((mem.dwTotalPhys - mem.dwAvailPhys) >> 20));
+                }
+                badge[sizeof(badge) - 1] = 0;
+                if (cfg.showFps >= 2) UiPerfPanel(badge);
+                else UiFpsBadge(badge);
+            }
+            if (UiNotifyDraw()) {}
+            else if (s_osdAt && GetTickCount() - s_osdAt < OSD_MS)
+                UiToast(s_osd, (float)(GetTickCount() - s_osdAt), (float)OSD_MS);
+            else if (frames < 300)
+            {
+                UiToast(Tr(T_HINT), (float)frames * 16.7f, 5000.0f);
+            }
+            UiEnd();
+            dev->Present(NULL, NULL, NULL, NULL);
+        };
+
 #ifdef EMU_TRACE
         if (cfg.traceField > 0 && frames + 1 == (u32)cfg.traceField)
         {
@@ -1822,7 +2578,24 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         else
 #endif
         sh4_refresh_rounding();
-        result = run_frame_guarded(crash, sizeof(crash));
+        if (presentPending)
+        {
+            g_dc_slice_break = renderer_idle;
+            result = run_frame_guarded(crash, sizeof(crash));
+            g_dc_slice_break = NULL;
+            if (result == 1)
+            {
+                sh4_host_rounding();
+                prof_begin(PROF_PRESENT);
+                present_field();
+                prof_end(PROF_PRESENT);
+                presentPending = 0;
+                sh4_refresh_rounding();
+                result = run_frame_guarded(crash, sizeof(crash));
+            }
+        }
+        else
+            result = run_frame_guarded(crash, sizeof(crash));
         sh4_host_rounding();
         if (result == -2)
         {
@@ -1915,16 +2688,17 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             break;
         }
         prof_begin(PROF_PRESENT);
-        skipPresent = !skippedLast && cfg.gpuDisplay && xb_pvr_busy();
-        skippedLast = skipPresent;
-        if (!skipPresent)
+        if (s_presentLate && !presentPending && cfg.gpuDisplay && xb_pvr_busy())
         {
-            xb_pvr_sync();
-            tex = cfg.gpuDisplay ? xb_pvr_display() : NULL;
-            if (!s_fb) s_fb = (u32 *)malloc(FB_MAX_W * FB_MAX_H * sizeof(u32));
-            if (!tex && s_fb && pvr_read_framebuffer(s_fb, &w, &h) && w > 0 && h > 0) tex = upload(dev, w, h);
-            screen.tex = tex;
+            presentPending = 1;
+            skipPresent = 1;
         }
+        else
+        {
+            presentPending = 0;
+            skipPresent = !skippedLast && cfg.gpuDisplay && xb_pvr_busy();
+        }
+        skippedLast = skipPresent;
 
         QueryPerformanceCounter(&now);
         if (now.QuadPart - t0.QuadPart >= freq.QuadPart)
@@ -2182,49 +2956,11 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             t0 = now;
             cyclesAtT0 = sched_now();
             if (maple_vmu_take_dirty()) vmu_save();
+            naomi_nvram_save();
             if (cfg.sampler && ++seconds % 5 == 0) xb_sampler_report();
         }
 
-        if (!skipPresent)
-        {
-        XbRaBadgesPump(dev);
-        dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
-        UiBegin(dev);
-        if (tex) draw_picture(dev, tex, &cfg);
-        if (tex && cfg.lightGun) draw_gun_sight();
-        if (cfg.showFps)
-        {
-            char badge[192];
-            int n = _snprintf(badge, sizeof(badge), "%.1f FPS", fps);
-            if (cfg.showFps >= 2 && n > 0)
-            {
-                char sp[48], res[48];
-                _snprintf(sp, sizeof(sp) - 1, Tr(T_SPEED_PCT), speed > 0 ? (int)(speed + 0.5) : 0);
-                sp[sizeof(sp) - 1] = 0;
-                shown_resolution(res, sizeof(res), screen.tex, &cfg);
-                n += _snprintf(badge + n, sizeof(badge) - n, "\n%s\n%s", sp, res);
-            }
-            if (cfg.showFps >= 3 && n > 0 && n < (int)sizeof(badge))
-            {
-                MEMORYSTATUS mem;
-                GlobalMemoryStatus(&mem);
-                _snprintf(badge + n, sizeof(badge) - n, "\nCPU %d%%\nRAM %u MB", (int)(cpuLoad * 100 + 0.5),
-                          (unsigned)((mem.dwTotalPhys - mem.dwAvailPhys) >> 20));
-            }
-            badge[sizeof(badge) - 1] = 0;
-            if (cfg.showFps >= 2) UiPerfPanel(badge);
-            else UiFpsBadge(badge);
-        }
-        if (UiNotifyDraw()) {}
-        else if (s_osdAt && GetTickCount() - s_osdAt < OSD_MS)
-            UiToast(s_osd, (float)(GetTickCount() - s_osdAt), (float)OSD_MS);
-        else if (frames < 300)
-        {
-            UiToast(Tr(T_HINT), (float)frames * 16.7f, 5000.0f);
-        }
-        UiEnd();
-        dev->Present(NULL, NULL, NULL, NULL);
-        }
+        if (!skipPresent) present_field();
         prof_end(PROF_PRESENT);
         if (!audioThread) xb_audio_feed(aica_audio_read, aica_audio_available);
         {
@@ -2241,7 +2977,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             if (vsync && !skipPresent && !skippedBefore)
             {
                 s64 soonest = nextField - period + (s64)((double)period * (59.94 / 60.3));
-                nextField = t.QuadPart > soonest ? t.QuadPart : soonest;
+                nextField = t.QuadPart - soonest > period ? t.QuadPart - period : soonest;
             }
             else if (t.QuadPart - nextField > 3 * period) nextField = t.QuadPart;
             skippedBefore = skipPresent;
@@ -2260,9 +2996,18 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     }
     rumble_stop_all();
     if (maple_vmu_take_dirty()) vmu_save();
+    naomi_nvram_save();
     xb_pvr_sync();
     if (!vsync) dev->SetRenderState(D3DRS_PRESENTINTERVAL, D3DPRESENT_INTERVAL_ONE);
     LOG_INFO("[emu] stop after %u fields, pc %08X", frames, g_sh4.pc);
+    {
+        MEMORYSTATUS mem;
+        Sh4JitStats js;
+        GlobalMemoryStatus(&mem);
+        sh4_jit_stats(&js);
+        LOG_INFO("[emu] memory: %u MB used, %u MB free (%s); recompiler block table %u KB", (unsigned)((mem.dwTotalPhys - mem.dwAvailPhys) >> 20),
+                 (unsigned)(mem.dwAvailPhys >> 20), mem_machine_name(g_machine), js.tablePages * 8);
+    }
     {
         extern s16 *g_aica_dump;
         extern u32 g_aica_dump_n;
@@ -2289,6 +3034,12 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     }
     xb_log_flush();
     dc_insert_disc(NULL);
+    if (s_naomiImage)
+    {
+        naomi_cart_insert(NULL, 0, 0);
+        fclose(s_naomiImage);
+        s_naomiImage = NULL;
+    }
     disc_set_read_ahead(-2);
     XbRaGameEnd();
     wide_patch_set(NULL);

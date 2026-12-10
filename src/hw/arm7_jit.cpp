@@ -15,6 +15,7 @@
 #define MAX_BLOCKS (1u << 14)
 #define ARAM_WORDS (ARAM_SIZE >> 2)
 #define CODE_PAGES (ARAM_SIZE >> 10)
+#define CODE_PAGES_MAX (ARAM_SIZE_MAX >> 10)
 #define BLOCK_ROOM (64u * 96u + 256u)
 
 struct ArmBlock
@@ -29,14 +30,17 @@ static void (*s_flush)(void *addr, u32 len);
 static ArmBlock *s_blocks;
 static u32 s_blockCount;
 static u32 *s_blockAt;
-static u8 s_codePages[CODE_PAGES];
-static u8 s_codeWords[ARAM_WORDS / 8];
-static volatile u8 s_dirtyPages[CODE_PAGES];
+static u32 s_blockAtWords;
+static u8 s_codePages[CODE_PAGES_MAX];
+static u8 *s_codeWords;
+static volatile u8 s_dirtyPages[CODE_PAGES_MAX];
 static volatile int s_dirty;
 static int s_enabled, s_ready;
 static u32 *s_exit;
 static Arm7JitStats s_stats;
 u8 *g_arm7_jit_code;
+
+static int arm7_jit_size_tables(void);
 
 typedef void (*EnterFn)(const u32 *code);
 static EnterFn s_enter;
@@ -52,8 +56,8 @@ int arm7_jit_init(void *execMem, u32 size, void (*flushIcache)(void *addr, u32 l
     u32 *enter;
     if (!execMem || size < (256u << 10)) return -1;
     if (!s_blocks) s_blocks = (ArmBlock *)calloc(MAX_BLOCKS, sizeof(ArmBlock));
-    if (!s_blockAt) s_blockAt = (u32 *)calloc(ARAM_WORDS, sizeof(u32));
-    if (!s_blocks || !s_blockAt) return -1;
+    if (!s_codeWords) s_codeWords = (u8 *)calloc(ARAM_SIZE_MAX / 32, 1);
+    if (!s_blocks || !s_codeWords || arm7_jit_size_tables() != 0) return -1;
     s_mem = (u32 *)execMem;
     s_memWords = size / 4;
     s_flush = flushIcache;
@@ -85,6 +89,21 @@ int arm7_jit_init(void *execMem, u32 size, void (*flushIcache)(void *addr, u32 l
 #endif
 }
 
+static int arm7_jit_size_tables(void)
+{
+    if (s_blockAt && s_blockAtWords == ARAM_WORDS) return 0;
+    free(s_blockAt);
+    s_blockAt = (u32 *)calloc(ARAM_WORDS, sizeof(u32));
+    s_blockAtWords = s_blockAt ? ARAM_WORDS : 0;
+    if (!s_blockAt)
+    {
+        s_ready = s_enabled = 0;
+        g_arm7_jit_code = NULL;
+        return -1;
+    }
+    return 0;
+}
+
 void arm7_jit_enable(int on)
 {
     s_enabled = on && s_ready;
@@ -99,10 +118,10 @@ int arm7_jit_active(void)
 
 void arm7_jit_flush(void)
 {
-    if (!s_ready) return;
+    if (!s_ready || arm7_jit_size_tables() != 0) return;
     memset(s_blockAt, 0, ARAM_WORDS * sizeof(u32));
     memset(s_codePages, 0, sizeof(s_codePages));
-    memset(s_codeWords, 0, sizeof(s_codeWords));
+    memset(s_codeWords, 0, ARAM_SIZE_MAX / 32);
     memset((void *)s_dirtyPages, 0, sizeof(s_dirtyPages));
     s_dirty = 0;
     s_blockCount = 0;

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mohamed Aymen
 // SPDX-License-Identifier: GPL-2.0-only
 #include "hle_bios.h"
+#include "hle_font.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -185,6 +186,18 @@ static void reset_mode(void)
 }
 
 static Disc *disc(void) { return gdrom_disc(); }
+
+static u32 disc_type_reported(Disc *d)
+{
+    u8 buf[2048];
+    u32 base, i;
+    if (d->type == DISC_GDROM) return 0x80;
+    base = iso_base_fad(d);
+    if (base && disc_read(d, base, 1, buf, 2048) && !memcmp(buf, "SEGA", 4))
+        for (i = 0x20; i + 6 <= 0x30; i++)
+            if (!memcmp(buf + i, "GD-ROM", 6)) return 0x80;
+    return 0x20;
+}
 
 static void read_sectors(u32 addr, u32 fad, u32 count, int dma)
 {
@@ -522,7 +535,7 @@ static void syscall_gdrom(int second)
         else
         {
             mem_write32(R[4], s_gd.status == GDC_BUSY || s_gd.status == GDC_CONTINUE || cdda_playing() ? 3 : 1);
-            mem_write32(R[4] + 4, disc()->type == DISC_GDROM ? 0x80 : 0x20);
+            mem_write32(R[4] + 4, disc_type_reported(disc()));
         }
         R[0] = 0;
         break;
@@ -837,12 +850,22 @@ static void trap(u32 addr)
     if (g_sh4.pc == pc) g_sh4.pc = g_sh4.pr;
 }
 
+static void install_font(void)
+{
+    u32 size = hle_font_size();
+    u8 *font = (u8 *)malloc(size);
+    if (font && hle_font_unpack(font) == 0) mem_import_bytes(g_bios + HLE_FONT_ROM_OFFSET, font, size);
+    else LOG_WARN("[hle] no system font: its table could not be unpacked");
+    free(font);
+}
+
 void hle_bios_install(int region, int language)
 {
     s_region = region >= 0 && region <= 2 ? region : HLE_REGION_USA;
     s_language = language >= HLE_LANG_JAPANESE && language <= HLE_LANG_ITALIAN ? language : HLE_LANG_ENGLISH;
     memset(g_bios, 0, BIOS_SIZE);
     buf_w16(g_bios, 0, SH4_HLE_TRAP_OPCODE);
+    install_font();
     make_flash();
     hle_bios_init();
     g_sh4_hle_trap = trap;

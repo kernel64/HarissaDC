@@ -5,7 +5,7 @@
 
 #include "../mem/mem.h"
 
-#define VRAM_MASK (VRAM_SIZE - 1)
+#define VRAM_MASK vramMask
 
 static u32 log2u(u32 v)
 {
@@ -164,6 +164,7 @@ void tex_untwiddle(u32 i, u32 w, u32 h, u32 *x, u32 *y)
 
 int tex_decode_rect(const TexDesc *d, const u8 *vram, const u32 *palette, u32 *out, u32 x0, u32 y0, u32 x1, u32 y1)
 {
+    const u32 vramMask = VRAM_SIZE - 1;
     u32 tcw = d->tcw, w = d->width, h = d->height, x, y;
     u32 fmt = (tcw >> 27) & 7, addr = (tcw & 0x1FFFFF) << 3;
     u32 xo[1024], yo[1024];
@@ -203,6 +204,7 @@ int tex_decode_rect(const TexDesc *d, const u8 *vram, const u32 *palette, u32 *o
 
 int tex_decode(const TexDesc *d, const u8 *vram, const u32 *palette, u32 *out)
 {
+    const u32 vramMask = VRAM_SIZE - 1;
     u32 tcw = d->tcw, w = d->width, h = d->height, x, y;
     u32 fmt = (tcw >> 27) & 7, addr = (tcw & 0x1FFFFF) << 3;
     int mipmapped = (tcw >> 31) & 1, vq = (tcw >> 30) & 1, scan = (tcw >> 26) & 1;

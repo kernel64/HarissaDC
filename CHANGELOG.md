@@ -1,5 +1,35 @@
 # Changes
 
+## 0.5.0 (2026-12-10)
+
+**New**
+
+- **NAOMI arcade games**. Put the game's ROM set zip in the `games` folder, named as MAME names it (for example `slasho.zip`); a clone needs its parent's zip beside it. Encrypted cartridges are supported. Decrypted dumps (a `.bin` or `.dat`, with or without its `.lst`, in a zip or 7z) work too. GD-ROM games: the set's zip plus its disc (`.chd`, `.gdi` or `.cue`) beside it or in a folder named after the set. On the first start the game's cartridge is built into `cache\naomi` (about 40 seconds for Slash Out; large games take several hundred MB there).
+- **Atomiswave arcade games**: the 34 Atomiswave ROM sets (for example `kofxi.zip` for The King of Fighters XI), in the `games` folder.
+- **No arcade BIOS needed**: HarissaDC has its own for both. Sega's NAOMI BIOS (`naomi.zip`) and Sammy's Atomiswave BIOS (`awbios.zip`) are optional, in the `bios` folder; save states work with or without them.
+- **Arcade controls**: L3 inserts a coin, R3 is Service, BACK + R3 is Test (the arcade settings menu); the emulator menu has the same three. Each game gets its own layout: wheels and pedals on the left stick and the triggers (Crazy Taxi, 18 Wheeler, Maximum Speed...), six-button fighting games (X Y RB / A B RT), light guns (aim with the left stick, A or RT fires, B fires off the screen).
+- **Free play** by default; add `freeplay=0` to `harissadc.ini` to play with coins (the game's previous coin setting comes back).
+- Arcade games get their box art (NAOMI and Atomiswave pictures), their 16:9 patches when there is one, and vertical games are turned with **Orientation: Auto**.
+
+**Faster**
+
+- **Shenmue**: 60 fps with V-Sync on (about 47 before).
+- **Virtua Tennis 2 (Europe)**: matches at 56-60 fps (40-45 before).
+
+**Fixed**
+
+- **Evil Twin**: a strip of the scene showed above the black bar at the top of the screen.
+- **DX Game of Life - Jinsei** (self-boot CDI): black screen with the built-in BIOS.
+- **Ikaruga**: after "Now Loading" the screen stayed black with only the game's logo. With the built-in BIOS, the text games write with the console's own font (here "save file created, press Start") was invisible; the built-in BIOS now has a system font.
+- **NeoGeo Battle Coliseum** (Atomiswave): the screen stayed black after pressing Start on the title screen; the player select screen, the versus screen and the fights now follow.
+- **Rayman 2**: a grid of bright lines on the ground (since 0.4.1).
+
+**Known issues**
+
+- Arcade games that need a network server (Dragon Treasure 3...) stop and wait for it; the trackball games (Bass Fishing Challenge, Wai Wai Drive) have no trackball yet.
+- The Atomiswave versions of the wheel and light gun games (Maximum Speed, Faster Than Speed, Sports Shooting USA, Ranger Mission...) are not checked on a console yet.
+- Looney Tunes: Space Race's races, Unreal Tournament and Dragon Riders stay below 60 fps in their heaviest scenes.
+
 ## 0.4.1 (2026-12-03)
 
 **New**

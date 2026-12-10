@@ -104,7 +104,7 @@ static void ch2_done(void *, u32)
 
 static u32 sort_start_link(void)
 {
-    u32 table = 0x0C000000u | (REG(SB_SDSTAW) & 0x00FFFFE0u), n = REG(SB_SDDIV)++;
+    u32 table = 0x0C000000u | (REG(SB_SDSTAW) & (RAM_SIZE - 32)), n = REG(SB_SDDIV)++;
     return REG(SB_SDWLT) & 1 ? mem_read32(table + n * 4) : mem_read16(table + n * 2);
 }
 
@@ -117,7 +117,7 @@ static void sort_dma(void)
     {
         u32 ea, size, next, i;
         link = REG(SB_SDLAS) & 1 ? link * 32 : link & ~31u;
-        ea = 0x0C000000u | ((REG(SB_SDBAAW) + link) & 0x00FFFFE0u);
+        ea = 0x0C000000u | ((REG(SB_SDBAAW) + link) & (RAM_SIZE - 32));
         size = mem_read32(ea + 0x18);
         next = mem_read32(ea + 0x1C);
         if (size > 0x8000) size = 0x8000;

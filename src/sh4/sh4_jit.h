@@ -27,12 +27,14 @@ struct Sh4JitStats
     u64 slices;
     u64 codePartWrites;
     u32 codeBytes;
+    u32 tablePages;
 };
 
 int sh4_jit_init(void *execMem, u32 size, void (*flushIcache)(void *addr, u32 len));
 void sh4_jit_enable(int on);
 int sh4_jit_active(void);
 void sh4_jit_flush(void);
+int sh4_jit_machine_changed(void);
 void sh4_jit_run(s32 cycles);
 void sh4_jit_stats(Sh4JitStats *out);
 void sh4_jit_stop_chain(void);

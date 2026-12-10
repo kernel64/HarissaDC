@@ -8,6 +8,7 @@
 
 #include "holly.h"
 #include "maple.h"
+#include "naomi.h"
 #include "../core/log.h"
 #include "../core/state.h"
 #include "../core/sched.h"
@@ -117,13 +118,14 @@ static void spg_line(void *, u32 late)
     if (s_line >= s_lines)
     {
         s_line = 0;
-        if (REG(SPG_CONTROL) & 0x10) s_field ^= 1;
+        s_field = REG(SPG_CONTROL) & 0x10 ? s_field ^ 1 : 0;
     }
     if (s_line == vbIn)
     {
         s_frames++;
         holly_raise(HOLLY_VBLANK_IN);
         maple_vblank();
+        if (g_machine == MACHINE_NAOMI) naomi_vblank();
     }
     if (s_line == vbOut) holly_raise(HOLLY_VBLANK_OUT);
     if (hbMode == 2 || (hbMode == 0 && s_line == hbLine) || (hbMode == 1 && hbLine && s_line % hbLine == 0))
@@ -443,14 +445,14 @@ void pvr_fb_store(u32 line, u32 x, u32 argb, u32 ctrl)
     case 2: v = (a >> 4) << 12 | (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4); break;
     case 3: v = (a >= threshold ? 0x8000u : 0) | (r >> 3) << 10 | (g >> 3) << 5 | (b >> 3); break;
     case 4:
-        buf_w8(g_vram, vram_offset64((line + x * 3) & 0x007FFFFFu), (u8)b);
-        buf_w8(g_vram, vram_offset64((line + x * 3 + 1) & 0x007FFFFFu), (u8)g);
-        buf_w8(g_vram, vram_offset64((line + x * 3 + 2) & 0x007FFFFFu), (u8)r);
+        buf_w8(g_vram, vram_offset64((line + x * 3) & (VRAM_SIZE - 1)), (u8)b);
+        buf_w8(g_vram, vram_offset64((line + x * 3 + 1) & (VRAM_SIZE - 1)), (u8)g);
+        buf_w8(g_vram, vram_offset64((line + x * 3 + 2) & (VRAM_SIZE - 1)), (u8)r);
         return;
-    case 5: buf_w32(g_vram, vram_offset64((line + x * 4) & 0x007FFFFCu), (kval << 24) | (argb & 0xFFFFFF)); return;
-    default: buf_w32(g_vram, vram_offset64((line + x * 4) & 0x007FFFFCu), argb); return;
+    case 5: buf_w32(g_vram, vram_offset64((line + x * 4) & (VRAM_SIZE - 4)), (kval << 24) | (argb & 0xFFFFFF)); return;
+    default: buf_w32(g_vram, vram_offset64((line + x * 4) & (VRAM_SIZE - 4)), argb); return;
     }
-    buf_w16(g_vram, vram_offset64((line + x * 2) & 0x007FFFFEu), (u16)v);
+    buf_w16(g_vram, vram_offset64((line + x * 2) & (VRAM_SIZE - 2)), (u16)v);
 }
 
 void pvr_regs_copy(u32 *out)
@@ -491,7 +493,7 @@ u32 pvr_reg(u32 addr)
 
 static void start_render(void)
 {
-    u32 param = REG(0x005F8020) & 0x7FFFFFu, bytes;
+    u32 param = REG(0x005F8020) & (VRAM_SIZE - 1), bytes;
     s_renderData = s_taData;
     s_renderWords = s_taWords;
     if (param != s_taIsp || !s_taWords)
@@ -562,7 +564,7 @@ void pvr_write(u32 addr, u32 value, int size)
         if (value & 0x80000000u)
         {
             ta_keep_list();
-            s_taIsp = REG(TA_ISP_BASE) & 0x7FFFFFu;
+            s_taIsp = REG(TA_ISP_BASE) & (VRAM_SIZE - 1);
             ta_reset();
             REG(TA_ITP_CURRENT) = REG(TA_ISP_BASE);
             REG(TA_NEXT_OPB) = REG(TA_NEXT_OPB_INIT);
@@ -733,7 +735,7 @@ int pvr_read_framebuffer(u32 *out, int *w, int *h)
             {
             case 0: case 1:
             {
-                u32 o = vram_offset64(off & 0x7FFFFE);
+                u32 o = vram_offset64(off & (VRAM_SIZE - 2));
                 u16 c = buf_r16(v, o);
                 if (depth == 0)
                     px = ((c >> 10 & 31) << 19) | ((c >> 5 & 31) << 11) | ((c & 31) << 3);
@@ -742,12 +744,12 @@ int pvr_read_framebuffer(u32 *out, int *w, int *h)
                 break;
             }
             case 2:
-                px = (u32)buf_r8(v, vram_offset64(off & 0x7FFFFF)) |
-                     ((u32)buf_r8(v, vram_offset64((off + 1) & 0x7FFFFF)) << 8) |
-                     ((u32)buf_r8(v, vram_offset64((off + 2) & 0x7FFFFF)) << 16);
+                px = (u32)buf_r8(v, vram_offset64(off & (VRAM_SIZE - 1))) |
+                     ((u32)buf_r8(v, vram_offset64((off + 1) & (VRAM_SIZE - 1))) << 8) |
+                     ((u32)buf_r8(v, vram_offset64((off + 2) & (VRAM_SIZE - 1))) << 16);
                 break;
             default:
-                px = buf_r32(v, vram_offset64(off & 0x7FFFFC)) & 0x00FFFFFF;
+                px = buf_r32(v, vram_offset64(off & (VRAM_SIZE - 4))) & 0x00FFFFFF;
                 break;
             }
             out[y * width + x] = px;
@@ -805,7 +807,7 @@ void pvr_state(StateIO *io)
     if (io->loading)
     {
         s_doneValid[0] = s_doneValid[1] = 0;
-        s_taIsp = REG(TA_ISP_BASE) & 0x7FFFFFu;
+        s_taIsp = REG(TA_ISP_BASE) & (VRAM_SIZE - 1);
     }
     STATE(io, s_fifo); STATE(io, s_fifoWords); STATE(io, s_paramWords); STATE(io, s_list); STATE(io, s_vertexWords);
     STATE(io, s_stats); STATE(io, s_lastStats); STATE(io, s_renders);

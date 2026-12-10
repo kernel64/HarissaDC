@@ -18,6 +18,8 @@
 #define DC_BTN_Y      (1u << 9)
 #define DC_BTN_X      (1u << 10)
 #define DC_BTN_D      (1u << 11)
+#define AW_BTN_SERVICE (1u << 13)
+#define AW_BTN_TEST    (1u << 14)
 
 struct MaplePad
 {
@@ -27,6 +29,8 @@ struct MaplePad
     u8 jx, jy;
     u8 gun, gunOff;
     u16 gunX, gunY;
+    u8 awAnalog;
+    u8 aw[4];
 };
 
 void maple_init(void);

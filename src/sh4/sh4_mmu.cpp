@@ -391,7 +391,7 @@ static void tc_fill(TcEntry *c, const TlbEntry *e, u32 va, int md, u32 tag)
     c->flags = f;
     c->tagRead = (f & (MMU_TC_READ | MMU_TC_RAM)) == (MMU_TC_READ | MMU_TC_RAM) ? tag : 0;
     c->tagWrite = (f & (MMU_TC_WRITE | MMU_TC_RAM)) == (MMU_TC_WRITE | MMU_TC_RAM) && !sh4_jit_ram_has_code(c->phys) ? tag : 0;
-    c->ramDelta = (c->phys & 0x00FFFFFFu) - (va & ~0x3FFu);
+    c->ramDelta = (c->phys & (RAM_SIZE - 1)) - (va & ~0x3FFu);
 }
 
 static void lut_fill(u32 va, const TcEntry *c)

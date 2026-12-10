@@ -51,6 +51,7 @@ void config_defaults(Config *c)
     c->idleSkip = 1;
     c->sh4Clock = -1;
     c->rotate = -1;
+    c->freePlay = 1;
     c->transSort = 1;
     c->modVols = 1;
     c->transDepth = 1;
@@ -223,8 +224,11 @@ static int on_key(void *user, const char *section, const char *key, const char *
     else if (ini_key_is(key, "gunx")) c->gunX = ini_int(value, c->gunX);
     else if (ini_key_is(key, "guny")) c->gunY = ini_int(value, c->gunY);
     else if (ini_key_is(key, "gunhpos")) c->gunHpos = ini_int(value, c->gunHpos);
+    else if (ini_key_is(key, "freeplay")) c->freePlay = ini_bool(value, c->freePlay);
+    else if (ini_key_is(key, "machine")) c->machine = ini_key_is(value, "naomi") ? 1 : 0;
     else if (ini_key_is(key, "mmusq")) c->mmuSq = ini_key_is(value, "on") ? 1 : ini_key_is(value, "off") ? 2 : 0;
     else if (ini_key_is(key, "renderwait")) c->renderWait = ini_key_is(value, "late") ? 1 : ini_key_is(value, "wait") ? 2 : 0;
+    else if (ini_key_is(key, "renderoverlap")) c->renderOverlap = ini_key_is(value, "on") ? 1 : ini_key_is(value, "off") ? 2 : 0;
     else if (ini_key_is(key, "fbreadback")) c->fbReadback = ini_key_is(value, "on") ? 1 : ini_key_is(value, "off") ? 2 : 0;
     else if (ini_key_is(key, "cable")) c->cable = ini_key_is(value, "vga") ? 1 : ini_key_is(value, "rgb") ? 2 : 0;
     else if (ini_key_is(key, "taskip")) c->taSkip = ini_bool(value, c->taSkip);

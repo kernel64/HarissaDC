@@ -47,8 +47,11 @@ struct Config
     int sampler;
     int gunX, gunY;
     int gunHpos;
+    int freePlay;
+    int machine;
     int mmuSq;
     int renderWait;
+    int renderOverlap;
     int fbReadback;
     int cable;
     int taSkip;

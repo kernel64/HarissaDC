@@ -28,8 +28,9 @@ static DWORD WINAPI sampler_main(LPVOID)
 {
     while (s_on)
     {
-        int section = g_prof_section;
+        int section;
         Sleep(1);
+        section = g_prof_section;
         if (section < 0 || section >= PROF_COUNT)
         {
             s_section[PROF_COUNT]++;

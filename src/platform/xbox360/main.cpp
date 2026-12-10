@@ -98,7 +98,7 @@ int __cdecl main()
 
     const char *drive = xb_log_open();
     xb_fs_set_data_drive(drive);
-    XbAchInit(strcmp(drive, "cache") != 0);
+    XbAchInit(!drive || strcmp(drive, "cache") != 0);
     LOG_INFO("[main] %s %s (Xbox 360), %s-endian, %d-bit pointers", EMU_NAME, EMU_VERSION,
              EMU_HOST_BIG_ENDIAN ? "big" : "little", (int)(sizeof(void *) * 8));
     load_settings(&cfg);
