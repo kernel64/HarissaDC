@@ -13,6 +13,7 @@
 #include "../../disc/archive7z.h"
 #include "../../disc/archivezip.h"
 #include "../../hw/naomi.h"
+#include "../../hw/naomi_builtin.h"
 #include "../../disc/disc.h"
 #include "../../hw/naomi_dimm.h"
 #include "../../hw/naomi_dump.h"
@@ -20,15 +21,50 @@
 
 static int s_tableState;
 
+static void sync_table_file(const char *path, const u8 *table, u32 size)
+{
+    FILE *f = fopen(path, "rb");
+    int same = 0, had = f != NULL;
+    if (f)
+    {
+        u8 *old = (u8 *)malloc(size + 1);
+        same = old && fread(old, 1, size + 1, f) == size && !memcmp(old, table, size);
+        free(old);
+        fclose(f);
+    }
+    if (same) return;
+    f = fopen(path, "wb");
+    if (f && fwrite(table, 1, size, f) == size && fclose(f) == 0)
+        LOG_INFO("[naomi] %s %s", path, had ? "replaced by the built-in table" : "written from the built-in table");
+    else
+    {
+        if (f) fclose(f);
+        LOG_ERROR("[naomi] could not write %s", path);
+    }
+}
+
 int XbNaomiTable(void)
 {
     char path[CONFIG_PATH_MAX];
     FILE *f;
     long n;
     u8 *data;
+    u32 size;
     if (s_tableState) return s_tableState > 0;
     s_tableState = -1;
     xb_fs_data_path(path, sizeof(path), "naomi", "naomi.dat");
+    size = naomi_builtin_size();
+    data = (u8 *)malloc(size);
+    if (data && naomi_builtin_unpack(data) == 0 && naomi_table_load(data, size) == 0)
+    {
+        s_tableState = 1;
+        sync_table_file(path, data, size);
+        free(data);
+        LOG_INFO("[naomi] %d ROM sets known (built-in table)", naomi_table_count());
+        return 1;
+    }
+    free(data);
+    LOG_ERROR("[naomi] built-in table damaged, reading naomi.dat");
     f = fopen(path, "rb");
     if (!f) f = fopen("game:\\naomi\\naomi.dat", "rb");
     if (!f) return 0;

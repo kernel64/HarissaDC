@@ -370,10 +370,12 @@ static const char *const s_lateRenderWait[] = {
     "MK-51033",
     "radirgyn",
     "MK-5118650",
+    "T15123N",
 };
 
 static const char *const s_presentLateList[] = {
     "MK-5118650",
+    "T15123N",
 };
 static int s_presentLate;
 
@@ -384,6 +386,20 @@ static int present_late_of(const char *product)
         if (!strcmp(product, s_presentLateList[k])) return 1;
     return 0;
 }
+
+#define PRESENT_SKIPS_MAX 3
+static const char *const s_presentSkipList[] = {
+    "T15123N",
+};
+
+static int present_skips_of(const char *product)
+{
+    size_t k;
+    for (k = 0; k < sizeof(s_presentSkipList) / sizeof(s_presentSkipList[0]); k++)
+        if (!strcmp(product, s_presentSkipList[k])) return PRESENT_SKIPS_MAX;
+    return 1;
+}
+static int s_presentSkips = 1;
 
 static int renderer_idle(void) { return !xb_pvr_busy(); }
 
@@ -856,6 +872,7 @@ static int run_frame_guarded(char *crash, int crashSize)
 }
 
 static char s_vmuPath[96];
+static int s_vmuShared;
 
 static void vmu_choose_card(const char *gameFolder, int shared)
 {
@@ -881,13 +898,43 @@ static int vmu_file_size(const char *path)
     return (int)size;
 }
 
-static void vmu_load(const char *gameFolder, int shared)
+static int vmu_read_file(const char *path, u8 *data)
+{
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD got = 0;
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (GetFileSize(h, NULL) == VMU_SIZE) ReadFile(h, data, VMU_SIZE, &got, NULL);
+    CloseHandle(h);
+    return got == VMU_SIZE ? 0 : -1;
+}
+
+static void vmu_save(void);
+
+static int vmu_from_shared_card(const char *title)
+{
+    static u8 shared[VMU_SIZE], card[VMU_SIZE];
+    char path[96];
+    int n;
+    if (!title || !title[0]) return 0;
+    xb_fs_data_path(path, sizeof(path), "saves", "vmu_a1.bin");
+    if (vmu_read_file(path, shared) != 0) return 0;
+    maple_vmu_format(card);
+    n = maple_vmu_copy_game_files(shared, card, title);
+    if (n <= 0) return 0;
+    maple_vmu_load(card);
+    vmu_save();
+    LOG_INFO("[emu] VMU: %d file(s) of \"%s\" copied from %s", n, title, path);
+    return 1;
+}
+
+static void vmu_load(const char *gameFolder, int shared, const char *title)
 {
     static u8 data[VMU_SIZE];
     char tmp[sizeof(s_vmuPath) + 4];
     DWORD got = 0;
     int size;
     vmu_choose_card(gameFolder, shared);
+    s_vmuShared = shared || !gameFolder || !gameFolder[0];
     _snprintf(tmp, sizeof(tmp), "%s.tmp", s_vmuPath);
     tmp[sizeof(tmp) - 1] = 0;
     size = vmu_file_size(s_vmuPath);
@@ -914,8 +961,22 @@ static void vmu_load(const char *gameFolder, int shared)
             CloseHandle(h);
         }
     }
+    if (got != VMU_SIZE && size < 0 && !s_vmuShared && vmu_from_shared_card(title)) return;
     maple_vmu_load(got == VMU_SIZE ? data : NULL);
     LOG_INFO("[emu] VMU: %s%s", s_vmuPath, got == VMU_SIZE ? "" : " (new, formatted)");
+}
+
+static void vmu_after_state_load(void)
+{
+    const u8 *card = maple_vmu_take_state_card();
+    char bak[sizeof(s_vmuPath) + 4];
+    if (!card || s_vmuShared || !s_vmuPath[0] || !memcmp(card, maple_vmu_image(), VMU_SIZE)) return;
+    _snprintf(bak, sizeof(bak), "%s.bak", s_vmuPath);
+    bak[sizeof(bak) - 1] = 0;
+    if (vmu_file_size(s_vmuPath) == VMU_SIZE) CopyFileA(s_vmuPath, bak, FALSE);
+    maple_vmu_load(card);
+    vmu_save();
+    LOG_INFO("[emu] VMU: the state's card (the one before kept as %s)", bak);
 }
 
 static char s_naomiSram[CONFIG_PATH_MAX], s_naomiEeprom[CONFIG_PATH_MAX], s_naomiMain[CONFIG_PATH_MAX], s_naomiCart[CONFIG_PATH_MAX];
@@ -1315,6 +1376,7 @@ static int state_load(const char *gameFolder, int slot, int disc, char *error, i
         return -1;
     }
     buf = (u8 *)malloc(size);
+    if (maple_vmu_take_dirty()) vmu_save();
     if (buf && file_io(h, buf, size, 0) == 0) r = dc_state_load(buf, size);
     CloseHandle(h);
     free(buf);
@@ -1326,6 +1388,7 @@ static int state_load(const char *gameFolder, int slot, int disc, char *error, i
     else
     {
         LOG_INFO("[emu] state loaded: %s", path);
+        vmu_after_state_load();
         XbRaStateLoaded(path);
     }
     return r;
@@ -1749,7 +1812,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     double cpuLoad = 0;
     u64 cyclesAtT0;
     u32 frames = 0, fpsFrames = 0, seconds = 0;
-    int skipPresent = 0, skippedLast = 0, presentPending = 0;
+    int skipPresent = 0, skippedLast = 0, presentPending = 0, pendingRun = 0;
     int audioThread = 0;
     int slowCpuWhenBehind = 0;
     int slowCpuClimb = 0;
@@ -1857,6 +1920,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         g_xb_pvr_late_wait = cfg.renderWait ? cfg.renderWait == 1 : naomiIndex >= 0 && late_render_wait_of(naomiSet.name);
     }
     s_presentLate = cfg.renderOverlap ? cfg.renderOverlap == 1 : naomiIndex >= 0 && present_late_of(naomiSet.name);
+    s_presentSkips = 1;
     {
         extern int g_xb_pvr_queue2;
         g_xb_pvr_queue2 = s_presentLate;
@@ -1916,6 +1980,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             g_xb_pvr_late_wait = cfg.renderWait ? cfg.renderWait == 1 : late_render_wait_of(info.product);
         }
         s_presentLate = cfg.renderOverlap ? cfg.renderOverlap == 1 : present_late_of(info.product);
+        s_presentSkips = present_skips_of(info.product);
         {
             extern int g_xb_pvr_queue2;
             g_xb_pvr_queue2 = s_presentLate;
@@ -2269,7 +2334,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     }
     dc_reset();
     xb_pvr_reset();
-    vmu_load(gameFolder, cfg.vmuShared);
+    vmu_load(gameFolder, cfg.vmuShared, info.title);
     cheats_load(&cfg, gameFolder[0] ? info.product : "", gameFolder);
     XbRaGameStart(disc);
     if (cfg.loadState)
@@ -2590,6 +2655,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
                 present_field();
                 prof_end(PROF_PRESENT);
                 presentPending = 0;
+                pendingRun = 0;
                 sh4_refresh_rounding();
                 result = run_frame_guarded(crash, sizeof(crash));
             }
@@ -2688,14 +2754,16 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             break;
         }
         prof_begin(PROF_PRESENT);
-        if (s_presentLate && !presentPending && cfg.gpuDisplay && xb_pvr_busy())
+        if (s_presentLate && pendingRun < s_presentSkips && cfg.gpuDisplay && xb_pvr_busy())
         {
             presentPending = 1;
+            pendingRun++;
             skipPresent = 1;
         }
         else
         {
             presentPending = 0;
+            pendingRun = 0;
             skipPresent = !skippedLast && cfg.gpuDisplay && xb_pvr_busy();
         }
         skippedLast = skipPresent;

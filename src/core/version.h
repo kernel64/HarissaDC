@@ -6,6 +6,6 @@
 
 #define EMU_NAME      "HarissaDC"
 #define EMU_SHORTNAME "harissadc"
-#define EMU_VERSION   "0.5.0"
+#define EMU_VERSION   "0.5.1"
 
 #endif

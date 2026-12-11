@@ -595,6 +595,7 @@ static void machine_state(StateIO *io)
     else cdda_reset();
     if (!io->loading || io->pos < h.total) modem_state(io);
     else modem_reset();
+    if (g_machine == MACHINE_DREAMCAST && (!io->loading || io->pos < h.total)) maple_vmu_state(io);
     if (g_machine == MACHINE_NAOMI) naomi_state(io);
     if (g_machine == MACHINE_ATOMISWAVE) aw_state(io);
 }

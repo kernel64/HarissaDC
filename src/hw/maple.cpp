@@ -10,6 +10,7 @@
 #include "pvr.h"
 #include "../core/log.h"
 #include "../core/sched.h"
+#include "../core/state.h"
 #include "../mem/mem.h"
 
 #define MAPLE_CMD_DEVICE_REQUEST 1
@@ -50,6 +51,8 @@ static int s_evDone;
 static u32 s_logged;
 static u8 s_vmu[VMU_SIZE];
 static int s_vmuDirty;
+static u8 s_vmuFromState[VMU_SIZE];
+static int s_vmuStateLoaded;
 
 struct Rumble
 {
@@ -235,6 +238,98 @@ int maple_vmu_take_dirty(void)
     int d = s_vmuDirty;
     s_vmuDirty = 0;
     return d;
+}
+
+void maple_vmu_state(StateIO *io)
+{
+    state_tag(io, "VMU ");
+    if (!io->loading)
+    {
+        state_io(io, s_vmu, VMU_SIZE);
+        return;
+    }
+    state_io(io, s_vmuFromState, VMU_SIZE);
+    s_vmuStateLoaded = !io->error;
+}
+
+const u8 *maple_vmu_take_state_card(void)
+{
+    if (!s_vmuStateLoaded) return NULL;
+    s_vmuStateLoaded = 0;
+    return s_vmuFromState;
+}
+
+static u32 get16(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8);
+}
+
+static void vmu_name_key(const u8 *in, u32 n, char *out, u32 outSize)
+{
+    u32 i, k = 0;
+    for (i = 0; i < n && in[i] && k + 1 < outSize; i++)
+    {
+        u8 c = in[i];
+        if (c >= 'a' && c <= 'z') c = (u8)(c - 32);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out[k++] = (char)c;
+    }
+    out[k] = 0;
+}
+
+static int vmu_desc_matches(const u8 *desc, u32 n, const char *titleKey)
+{
+    char key[48];
+    u32 kl, tl = (u32)strlen(titleKey);
+    vmu_name_key(desc, n, key, sizeof(key));
+    kl = (u32)strlen(key);
+    if (tl < 6 || kl < 6) return 0;
+    if (strstr(key, titleKey)) return 1;
+    return kl >= 8 && strstr(titleKey, key) != NULL;
+}
+
+int maple_vmu_copy_game_files(const u8 *from, u8 *to, const char *title)
+{
+    const u8 *froot = from + VMU_ROOT * 512, *ffat = from + VMU_FAT * 512;
+    u8 *tfat = to + VMU_FAT * 512;
+    char titleKey[48];
+    u32 d, e, copied = 0;
+    if (memcmp(froot, "\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55\x55", 16)) return 0;
+    if (get16(froot + 0x46) != VMU_FAT || get16(froot + 0x4A) != VMU_DIR || get16(froot + 0x4C) != VMU_DIR_BLOCKS) return 0;
+    vmu_name_key((const u8 *)title, 128, titleKey, sizeof(titleKey));
+    for (d = 0; d < VMU_DIR_BLOCKS; d++)
+        for (e = 0; e < 16; e++)
+        {
+            const u8 *ent = from + (VMU_DIR - d) * 512 + e * 32;
+            u32 chain[VMU_USER], n = 0, b, hdr, i, slot = 0;
+            u8 *dst = NULL;
+            if (ent[0] != 0x33 && ent[0] != 0xCC) continue;
+            for (b = get16(ent + 2); b < VMU_USER && n < VMU_USER; b = get16(ffat + b * 2)) chain[n++] = b;
+            if (b != FAT_END || n == 0 || n != get16(ent + 0x18)) continue;
+            hdr = get16(ent + 0x1A);
+            if (hdr >= n) continue;
+            {
+                const u8 *h = from + chain[hdr] * 512;
+                if (!vmu_desc_matches(h, 16, titleKey) && !vmu_desc_matches(h + 0x10, 32, titleKey) &&
+                    !vmu_desc_matches(h + 0x30, 16, titleKey))
+                    continue;
+            }
+            for (i = 0; i < n && get16(tfat + chain[i] * 2) == FAT_FREE; i++) {}
+            if (i < n) continue;
+            for (slot = 0; slot < VMU_DIR_BLOCKS * 16; slot++)
+            {
+                dst = to + (VMU_DIR - slot / 16) * 512 + (slot % 16) * 32;
+                if (dst[0] != 0x33 && dst[0] != 0xCC) break;
+            }
+            if (slot == VMU_DIR_BLOCKS * 16) return (int)copied;
+            for (i = 0; i < n; i++)
+            {
+                memcpy(to + chain[i] * 512, from + chain[i] * 512, 512);
+                put16(tfat + chain[i] * 2, i + 1 < n ? chain[i + 1] : FAT_END);
+            }
+            memcpy(dst, ent, 32);
+            copied++;
+        }
+    return (int)copied;
 }
 
 static void vmu_info(u32 data)

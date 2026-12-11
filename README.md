@@ -54,7 +54,8 @@ On the first start, choose your language. The game list then shows your games.
   for Slash Out; large games take several hundred MB there).
 - No BIOS is needed. Sega's NAOMI BIOS (`naomi.zip`) and Sammy's Atomiswave BIOS
   (`awbios.zip`) are optional, in the `bios` folder.
-- The game list needs `naomi\naomi.dat` (in the release zip) beside `default.xex`.
+- The list of arcade sets is built into the emulator; it writes it out as `naomi\naomi.dat`
+  beside `default.xex` when that file is missing or out of date.
 - **Free play** is on; add `freeplay=0` to `harissadc.ini` to play with coins.
 - **Controls**: L3 inserts a coin, R3 is Service, BACK + R3 is Test (the arcade settings
   menu); the emulator menu has the same three. Each game gets its own layout: wheels and

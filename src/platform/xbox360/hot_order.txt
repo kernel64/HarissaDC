@@ -1,0 +1,10 @@
+?pvr_ta_fifo@@YAXPBII@Z
+?ta_param@@YAXPBII@Z
+?ta_param_words@@YAII@Z
+?sh4_sq_flush_to@@YAXII@Z
+?sh4_sq_flush@@YAXI@Z
+?mem_write_burst@@YAHIPBII@Z
+?pvr_ta_dma@@YAXIII@Z
+?mem_write32@@YAXII@Z
+?mem_read32@@YAII@Z
+?sh4_jit_run@@YAXH@Z

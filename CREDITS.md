@@ -25,7 +25,9 @@ Code from other projects:
 - **CHD**: MAME's "Compressed Hunks of Data" format (Aaron Giles, BSD-3). HarissaDC's reader
   (`src/disc/chd.cpp`, FLAC decoder and CD ECC included) is its own code.
 - **NAOMI**: set facts (chip names, CRCs, sizes, offsets, keys) come from MAME's -listxml and
-  its `naomi.cpp` driver, read by `tools/build_naomi_table.py`; the cartridge board, X76F100 and
+  its `naomi.cpp` driver (LGPL-2.1+; Samuele Zannoli, R. Belmont, ElSemi, David Haywood, Angelo
+  Salese, Olivier Galibert, MetalliC), read by `tools/build_naomi_table.py` into naomi.dat (also
+  built into the emulator); the cartridge board, X76F100 and
   93C46 behaviour was studied in MAME's naomibd, naomim2, x76f100 and eepromser (BSD-3) and its
   debugger. The cartridge protection follows the descriptions in MAME's 315-5881_crypt, naomim1
   and naomim4 (BSD-3; Andreas Naive, Olivier Galibert, David Haywood): the 315-5881's S-boxes,
@@ -44,6 +46,8 @@ Code from other projects:
   CC BY-SA 4.0), converted to `third_party/libretro-cheats/dreamcast_cheats.txt` by
   `tools/build_cheats.py`. The cheat formats (RetroArch's .cht entries, the Dreamcast code types)
   were studied from RetroArch's cheat manager and Flycast's cheat list (studied, not copied).
+- **Memory cards in save states**: the idea of keeping the VMU's flash in a save state comes from
+  Flycast's VMU device (`core/hw/maple/maple_devs.cpp`, studied, not copied).
 - **16:9 patches**: Flycast's table of widescreen game patches (`core/cheats.cpp`, GPL-2.0-or-later,
   https://github.com/flyinghead/flycast), codes by Esppiral, S4pph4rad, yzb37859365,
   Shenmue_Trilogy, Radaron, Virgin KLM, Joel, Zorlon, ELOTROLADO.NET, SEGARETRO.ORG and Sakuragi

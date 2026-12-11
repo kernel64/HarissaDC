@@ -1,5 +1,27 @@
 # Changes
 
+## 0.5.1 (2026-12-11)
+
+**New**
+
+- **Memory cards in save states**: a save state now keeps the game's memory card, and loading it puts that card back (the card that was there is kept beside it as `.bak`). A game that remembers where its file is on the card (Sonic Shuffle...) no longer stops on "No VMU found" after a state is loaded. Save states made with 0.5.1 do not load in 0.5.0; older states still load.
+- **Old saves come back**: the first time a game gets its own memory card, it takes that game's files from the card every game shared before 0.3.0 (`saves\vmu_a1.bin`).
+- **The NAOMI / Atomiswave set list is built into the emulator**: updating with the built-in updater is enough for the arcade games, no need to copy the `naomi` folder by hand any more (HarissaDC writes `naomi\naomi.dat` itself when it is missing or out of date).
+
+**Faster**
+
+- **Test Drive Le Mans**: races at about 55 fps (about 45 before).
+
+**Fixed**
+
+- **Sonic Shuffle**: stuck on "No VMU found. Please insert a VMU" after loading a save state (with states made from 0.5.1 on: a state made with an older version still lacks its card).
+
+**Known issues**
+
+- Arcade games that need a network server (Dragon Treasure 3...) stop and wait for it; the trackball games (Bass Fishing Challenge, Wai Wai Drive) have no trackball yet.
+- The Atomiswave versions of the wheel and light gun games (Maximum Speed, Faster Than Speed, Sports Shooting USA, Ranger Mission...) are not checked on a console yet.
+- Looney Tunes: Space Race's races, Unreal Tournament, Dragon Riders and Test Drive Le Mans stay below 60 fps in their heaviest scenes.
+
 ## 0.5.0 (2026-12-10)
 
 **New**

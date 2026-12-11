@@ -63,5 +63,9 @@ u8 *maple_vmu_image(void);
 void maple_vmu_load(const u8 *data);
 int maple_vmu_take_dirty(void);
 void maple_vmu_format(u8 *out);
+struct StateIO;
+void maple_vmu_state(StateIO *io);
+const u8 *maple_vmu_take_state_card(void);
+int maple_vmu_copy_game_files(const u8 *from, u8 *to, const char *title);
 
 #endif

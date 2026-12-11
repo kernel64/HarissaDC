@@ -201,7 +201,7 @@ static void ta_list_end(u32 pcw)
     s_list = LIST_NONE;
 }
 
-static u32 ta_param_words(u32 pcw)
+u32 ta_param_words(u32 pcw)
 {
     switch (PCW_PARA_TYPE(pcw))
     {
@@ -228,7 +228,7 @@ static u32 vertex_words(u32 pcw, int sprite)
     return 8;
 }
 
-static void ta_param(const u32 *p, u32 nw)
+void ta_param(const u32 *p, u32 nw)
 {
     u32 pcw = p[0], type = PCW_PARA_TYPE(pcw);
     if (!s_taWords)

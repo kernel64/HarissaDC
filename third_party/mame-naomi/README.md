@@ -3,7 +3,8 @@
 `naomi_sets.txt` lists the NAOMI ROM sets the emulator knows: each set's name, title, BIOS
 set, parent, cartridge board, region size, key and ID, and its chips (name, CRC-32, size,
 offset in the cartridge image). The facts come from MAME 0.289: its `-listxml` output and its
-`naomi.cpp` driver (region sizes, keys, IDs, reloads and copies, through
+`naomi.cpp` driver (LGPL-2.1+, copyright holders Samuele Zannoli, R. Belmont, ElSemi, David
+Haywood, Angelo Salese, Olivier Galibert, MetalliC; only facts are taken, no code) (region sizes, keys, IDs, reloads and copies, through
 `tools/naomi_layout_from_mame.py` and `tools/naomi_layout.txt`). See CREDITS.md.
 
 Made with:
@@ -27,6 +28,12 @@ MAME's `awboard.cpp` (BSD-3-Clause, notice in the file); only the values are tak
 `src/hw/atomiswave.cpp`. Each game's 8-bit key is not taken from anywhere: the emulator finds it
 from the cartridge's header (the key that decrypts its first bytes to "SYSTEM_X_APP").
 
-The release zip carries `naomi\naomi.dat`, beside the emulator, made from it with:
+The emulator carries the table itself (`src/hw/naomi_table_data.inc`, deflated) and writes it
+out as `naomi\naomi.dat` in its data folder when that file is missing or differs. Rebuild it
+whenever `naomi_sets.txt` changes:
+
+    python tools/build_naomi_table.py third_party/mame-naomi/naomi_sets.txt src/hw/naomi_table_data.inc
+
+The release zip still carries `naomi\naomi.dat` (same bytes), made with:
 
     python tools/build_naomi_table.py third_party/mame-naomi/naomi_sets.txt naomi.dat

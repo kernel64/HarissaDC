@@ -49,7 +49,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ProgramDatabaseFile>$(OutDir)$(ProjectName).pdb</ProgramDatabaseFile>
       <GenerateMapFile>true</GenerateMapFile>
-      <AdditionalOptions>/SECTION:.jitc,ERW %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/SECTION:.jitc,ERW /ORDER:@hot_order.txt %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <ImageXex>
       <ConfigurationFile>title\xex.xml</ConfigurationFile>

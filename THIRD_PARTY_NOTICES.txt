@@ -330,20 +330,23 @@ or (at your option) any later version; these tables are distributed in
 HarissaDC under version 2 of that licence (the LICENSE file).
 
 ================================================================
-NAOMI and Atomiswave tables - MAME (BSD-3-Clause)
+NAOMI and Atomiswave tables - MAME (BSD-3-Clause; set facts LGPL-2.1+)
 ================================================================
 third_party/mame-naomi/ holds facts and tables from MAME
 (https://github.com/mamedev/mame), only their values:
-- naomi_sets.txt (installed as naomi/naomi.dat): the ROM sets' names,
-  titles, chips, CRCs, sizes, offsets, keys and IDs, from MAME 0.289's
-  -listxml and its naomi.cpp driver;
+- naomi_sets.txt (built into the emulator as src/hw/naomi_table_data.inc
+  and written out as naomi/naomi.dat): the ROM sets' names, titles, chips,
+  CRCs, sizes, offsets, keys and IDs, from MAME 0.289's -listxml and its
+  naomi.cpp driver (LGPL-2.1-or-later, copyright holders Samuele Zannoli,
+  R. Belmont, ElSemi, David Haywood, Angelo Salese, Olivier Galibert,
+  MetalliC); only facts are taken, no code;
 - sega_315_5881_tables.h: the 315-5881 protection chip's tables (Andreas
   Naive, Olivier Galibert, David Haywood; 315-5881_crypt.cpp);
 - naomigd_des_tables.h: the DIMM board's DES tables (Olivier Galibert;
   naomigd.cpp);
 - awboard_tables.h: the Atomiswave ROM board's cipher tables (Olivier
   Galibert, Andreas Naive; awboard.cpp).
-Each table file carries its BSD-3-Clause notice:
+Each of the three table files carries its BSD-3-Clause notice:
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:
