@@ -58,7 +58,16 @@ void maple_keyboard_from_layout(int layout, u8 *modifiers, u8 keys[6]);
 void maple_set_rumble_pack(int plugged);
 int maple_take_rumble(int port, float *power, u32 *ms);
 
+void maple_set_microphone(int plugged);
+int maple_microphone(void);
+
 #define VMU_SIZE (128u * 1024u)
+#define VMU_CARDS 4
+void maple_vmu_plug(int card, int plugged);
+int maple_vmu_plugged(int card);
+u8 *maple_vmu_image_of(int card);
+void maple_vmu_load_of(int card, const u8 *data);
+int maple_vmu_take_dirty_of(int card);
 u8 *maple_vmu_image(void);
 void maple_vmu_load(const u8 *data);
 int maple_vmu_take_dirty(void);
@@ -66,6 +75,13 @@ void maple_vmu_format(u8 *out);
 struct StateIO;
 void maple_vmu_state(StateIO *io);
 const u8 *maple_vmu_take_state_card(void);
+struct StateIO;
+#define VMU_LCD_W 48
+#define VMU_LCD_H 32
+#define VMU_LCD_BYTES (VMU_LCD_W * VMU_LCD_H / 8)
+u32 maple_vmu_lcd(int card, u8 *out);
+void maple_vmu_lcd_set(int card, const u8 *sent);
+void maple_vmu_lcd_state(StateIO *io, int present);
 int maple_vmu_copy_game_files(const u8 *from, u8 *to, const char *title);
 
 #endif

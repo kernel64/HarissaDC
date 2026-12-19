@@ -118,7 +118,7 @@ next letter, B add or remove a favourite (favourites are listed first), RS renam
 | BACK | Emulator menu (resume, reset, save / load state, change disc, settings, back to the list, quit) |
 | BACK + RB | Quick save in the current slot |
 | BACK + LB | Quick load from the current slot |
-| BACK + D-pad left / right | Change the quick save slot |
+| BACK + D-pad left / right | Change the quick save slot (8 slots per game) |
 | BACK held (1.5 s) | Back to the game list |
 
 Up to 4 controllers are supported (Dreamcast ports A to D). Every Dreamcast button,
@@ -140,6 +140,12 @@ Hunting 2 get a light gun by themselves: the left stick aims, RT or A fires, B f
 the screen (reload), START is the gun's Start. For other shooting games, add
 `lightgun=1` to `harissadc.ini`.
 
+**Microphone**: the games made for the Dreamcast microphone (Seaman, Alien Front Online,
+Planet Ring) get one in slot B of controller 1, in place of its vibration pack, from an
+Xbox 360 headset, a USB microphone or a Kinect, in that order. **Settings > Advanced >
+Microphone** turns it off, or plugs one source in for any game. The sound only goes to the
+game. The Xbox 360 headset is not tested yet.
+
 ## Settings
 
 The settings are sorted into pages, from the game list (Y) and from the in-game menu:
@@ -152,13 +158,16 @@ The settings are sorted into pages, from the game list (Y) and from the in-game 
   16:9 and the texture filter need the GPU renderer.
 - **Controls**: see above.
 - **Interface**: language, FPS display (off, frame rate, a panel with speed, CPU, RAM and
-  resolution), box art downloads.
+  resolution), box art downloads, **Memory card screen** (the little screen of each
+  controller's memory card, in the side bars of the 4:3 picture; off by default; on a 4:3
+  display, over the corners of the picture).
 - **Achievements**: RetroAchievements (see below).
 - **Advanced**: CPU, renderer, BIOS (built-in, Sega's, or Sega's when present), V-Sync,
-  audio margin, CD audio (follow the game, or real time), **Fewer frames when slow** (when a
-  game falls behind, it keeps its real speed and shows fewer pictures instead of running in
-  slow motion; automatic for the games that need it), memory card (one per game, or one
-  shared). CPU, renderer and BIOS take
+  audio margin, CD audio (follow the game, or real time), **Emulated CPU speed** (Auto, or 100%
+  down to 30%; Auto slows the Dreamcast's CPU only when a game known to gain from it falls
+  behind: it keeps its real speed and shows fewer pictures; for another slow game, try 90%,
+  80%...), memory card (one per game, or one
+  shared), microphone (see above). CPU, renderer and BIOS take
   effect at the next start of a game. Sega's BIOS is optional: copy your own
   (`dc_boot.bin` and `dc_flash.bin`) to the `HarissaDC\bios` folder, and games start with
   the Dreamcast's boot animation, as on the real console.
@@ -184,6 +193,10 @@ The settings are sorted into pages, from the game list (Y) and from the in-game 
 
 The wider view and anamorphic need the GPU renderer. Like every setting, the choice can be
 saved for one game only.
+
+**4:3 displays**: when the console is set to a 4:3 display, the game's picture fills it (the
+16:9 choices are then off). `display=4:3` or `display=16:9` in `harissadc.ini` overrides the
+console's setting.
 
 ## Cheats
 

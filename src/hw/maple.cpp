@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "holly.h"
+#include "mic.h"
 #include "mie_jvs.h"
 #include "pvr.h"
 #include "../core/log.h"
@@ -23,16 +24,19 @@
 #define MAPLE_CMD_BLOCK_WRITE    12
 #define MAPLE_CMD_GET_LAST_ERROR 13
 #define MAPLE_CMD_SET_CONDITION  14
+#define MAPLE_CMD_MIC_CONTROL    15
 #define MAPLE_RESP_DEVICE_INFO   5
 #define MAPLE_RESP_ALL_STATUS    6
 #define MAPLE_RESP_ACK           7
 #define MAPLE_RESP_DATA          8
 #define MAPLE_RESP_UNKNOWN_CMD   0xFD
 #define MAPLE_RESP_FILE_ERROR    0xFB
+#define MAPLE_RESP_UNKNOWN_FUNC  0xFE
 #define MAPLE_FUNC_CONTROLLER    0x01000000u
 #define MAPLE_FUNC_STORAGE       0x02000000u
 #define MAPLE_FUNC_LCD           0x04000000u
 #define MAPLE_FUNC_CLOCK         0x08000000u
+#define MAPLE_FUNC_MICROPHONE    0x10000000u
 #define MAPLE_FUNC_VIBRATION     0x00010000u
 #define MAPLE_FUNC_LIGHT_GUN     0x80000000u
 #define MAPLE_FUNC_KEYBOARD      0x40000000u
@@ -49,8 +53,18 @@
 static MaplePad s_pads[4];
 static int s_evDone;
 static u32 s_logged;
-static u8 s_vmu[VMU_SIZE];
-static int s_vmuDirty;
+static u8 s_vmu[VMU_CARDS][VMU_SIZE];
+static int s_vmuDirty[VMU_CARDS];
+static int s_vmuPlugged[VMU_CARDS] = { 1 };
+static u8 s_lcd[VMU_CARDS][VMU_LCD_BYTES];
+static volatile int s_lcdShown[VMU_CARDS];
+static volatile u32 s_lcdNumber[VMU_CARDS] = { 1, 1, 1, 1 };
+
+static void lcd_new_picture(int card)
+{
+    s_lcdNumber[card] += 1 + (s_lcdNumber[card] + 1 == 0);
+    s_lcdShown[card] = 1;
+}
 static u8 s_vmuFromState[VMU_SIZE];
 static int s_vmuStateLoaded;
 
@@ -64,6 +78,7 @@ struct Rumble
 };
 static Rumble s_rumble[4];
 static int s_rumblePlugged = 1;
+static int s_micPlugged, s_micGain, s_micSeen;
 static int s_kbPort = -1, s_kbSeen;
 static u8 s_kbModifiers, s_kbKeys[6];
 
@@ -221,31 +236,100 @@ void maple_vmu_format(u8 *out)
     put16(fat + VMU_ROOT * 2, FAT_END);
 }
 
-u8 *maple_vmu_image(void)
+u8 *maple_vmu_image_of(int card)
 {
-    return s_vmu;
+    return s_vmu[card];
 }
 
-void maple_vmu_load(const u8 *data)
+void maple_vmu_load_of(int card, const u8 *data)
 {
-    if (data) memcpy(s_vmu, data, VMU_SIZE);
-    else maple_vmu_format(s_vmu);
-    s_vmuDirty = 0;
+    if (data) memcpy(s_vmu[card], data, VMU_SIZE);
+    else maple_vmu_format(s_vmu[card]);
+    s_vmuDirty[card] = 0;
 }
 
-int maple_vmu_take_dirty(void)
+u8 *maple_vmu_image(void) { return maple_vmu_image_of(0); }
+void maple_vmu_load(const u8 *data) { maple_vmu_load_of(0, data); }
+
+void maple_vmu_plug(int card, int plugged)
 {
-    int d = s_vmuDirty;
-    s_vmuDirty = 0;
+    if (card < 1 || card >= VMU_CARDS) return;
+    s_vmuPlugged[card] = plugged != 0;
+    if (!plugged) s_lcdShown[card] = 0;
+}
+
+int maple_vmu_plugged(int card)
+{
+    return card >= 0 && card < VMU_CARDS && s_vmuPlugged[card];
+}
+
+static int vmu_card_of_port(int port)
+{
+    int c1 = maple_controller1_port();
+    if (port == c1) return 0;
+    if (port >= 1 && port < VMU_CARDS && s_vmuPlugged[port]) return port;
+    return -1;
+}
+
+void maple_vmu_lcd_set(int card, const u8 *sent)
+{
+    u32 i;
+    for (i = 0; i < VMU_LCD_BYTES; i++)
+    {
+        u32 b = sent[i];
+        b = ((b & 0x0F) << 4) | ((b & 0xF0) >> 4);
+        b = ((b & 0x33) << 2) | ((b & 0xCC) >> 2);
+        b = ((b & 0x55) << 1) | ((b & 0xAA) >> 1);
+        s_lcd[card][VMU_LCD_BYTES - 1 - i] = (u8)b;
+    }
+    lcd_new_picture(card);
+}
+
+u32 maple_vmu_lcd(int card, u8 *out)
+{
+    if (card < 0 || card >= VMU_CARDS || !s_lcdShown[card]) return 0;
+    memcpy(out, s_lcd[card], VMU_LCD_BYTES);
+    return s_lcdNumber[card];
+}
+
+void maple_vmu_lcd_state(StateIO *io, int present)
+{
+    int c;
+    if (io->loading && !present)
+    {
+        memset(s_lcd, 0, sizeof(s_lcd));
+        for (c = 0; c < VMU_CARDS; c++) s_lcdShown[c] = 0;
+        return;
+    }
+    state_tag(io, "LCD ");
+    for (c = 0; c < VMU_CARDS; c++)
+    {
+        u32 shown = s_lcdShown[c];
+        STATE(io, shown);
+        state_io(io, s_lcd[c], VMU_LCD_BYTES);
+        if (io->loading && !io->error)
+        {
+            if (shown) lcd_new_picture(c);
+            else s_lcdShown[c] = 0;
+        }
+    }
+}
+
+int maple_vmu_take_dirty_of(int card)
+{
+    int d = s_vmuDirty[card];
+    s_vmuDirty[card] = 0;
     return d;
 }
+
+int maple_vmu_take_dirty(void) { return maple_vmu_take_dirty_of(0); }
 
 void maple_vmu_state(StateIO *io)
 {
     state_tag(io, "VMU ");
     if (!io->loading)
     {
-        state_io(io, s_vmu, VMU_SIZE);
+        state_io(io, s_vmu[0], VMU_SIZE);
         return;
     }
     state_io(io, s_vmuFromState, VMU_SIZE);
@@ -353,7 +437,7 @@ static u32 vmu_location(u32 word, u32 *phase)
     return be & 0xFFFF;
 }
 
-static int vmu_command(int port, u32 cmd, u32 from, u32 dataAddr, u32 words, u32 recv)
+static int vmu_command(int port, int card, u32 cmd, u32 from, u32 dataAddr, u32 words, u32 recv)
 {
     u32 self = (u32)(port << 6) | 0x01, func = words ? mem_read32(dataAddr) : 0, d, i;
     LOG_DEBUG("[maple] VMU command %u function %08X, %u words, location %08X", cmd, func, words, words > 1 ? mem_read32(dataAddr + 4) : 0);
@@ -410,7 +494,7 @@ static int vmu_command(int port, u32 cmd, u32 from, u32 dataAddr, u32 words, u32
         mem_write32(d + 4, mem_read32(dataAddr + 4));
         for (i = 0; i < 512; i += 4)
         {
-            const u8 *p = &s_vmu[block * 512 + i];
+            const u8 *p = &s_vmu[card][block * 512 + i];
             mem_write32(d + 8 + i, (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24));
         }
         return 1;
@@ -418,7 +502,18 @@ static int vmu_command(int port, u32 cmd, u32 from, u32 dataAddr, u32 words, u32
     case MAPLE_CMD_BLOCK_WRITE:
     {
         u32 phase, block, n;
-        if (func == MAPLE_FUNC_LCD || func == MAPLE_FUNC_CLOCK)
+        if (func == MAPLE_FUNC_LCD)
+        {
+            if (words - 2 == VMU_LCD_BYTES / 4)
+            {
+                u8 sent[VMU_LCD_BYTES];
+                for (i = 0; i < VMU_LCD_BYTES; i++) sent[i] = mem_read8(dataAddr + 8 + i);
+                maple_vmu_lcd_set(card, sent);
+            }
+            response(recv, MAPLE_RESP_ACK, from, self, 0);
+            return 1;
+        }
+        if (func == MAPLE_FUNC_CLOCK)
         {
             response(recv, MAPLE_RESP_ACK, from, self, 0);
             return 1;
@@ -434,10 +529,10 @@ static int vmu_command(int port, u32 cmd, u32 from, u32 dataAddr, u32 words, u32
         for (i = 0; i < n; i += 4)
         {
             u32 v = mem_read32(dataAddr + 8 + i);
-            u8 *p = &s_vmu[block * 512 + phase * 128 + i];
+            u8 *p = &s_vmu[card][block * 512 + phase * 128 + i];
             p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
         }
-        s_vmuDirty = 1;
+        s_vmuDirty[card] = 1;
         response(recv, MAPLE_RESP_ACK, from, self, 0);
         return 1;
     }
@@ -548,6 +643,103 @@ static int rumble_command(int port, u32 cmd, u32 from, u32 dataAddr, u32 words, 
     return 1;
 }
 
+void maple_set_microphone(int plugged)
+{
+    if (s_micPlugged && !plugged) mic_stop();
+    s_micPlugged = plugged != 0;
+}
+
+int maple_microphone(void) { return s_micPlugged; }
+
+static void mic_info(u32 data)
+{
+    mem_write32(data + 0, MAPLE_FUNC_MICROPHONE);
+    mem_write32(data + 4, 0xF0000000u);
+    mem_write32(data + 8, 0);
+    mem_write32(data + 12, 0);
+    mem_write8(data + 16, 0xFF);
+    mem_write8(data + 17, 0);
+    write_string(data + 18, "MicDevice for Dreameye", 30);
+    write_string(data + 48, "Produced By or Under License From SEGA ENTERPRISES,LTD.", 60);
+    mem_write16(data + 108, 0x012C);
+    mem_write16(data + 110, 0x012C);
+}
+
+static int microphone_command(int port, u32 cmd, u32 from, u32 dataAddr, u32 words, u32 recv)
+{
+    u32 self = (u32)(port << 6) | 0x02, sub = 0, value = 0, d, i;
+    switch (cmd)
+    {
+    case MAPLE_CMD_DEVICE_REQUEST:
+    case MAPLE_CMD_ALL_STATUS:
+        mic_info(response(recv, cmd == MAPLE_CMD_DEVICE_REQUEST ? MAPLE_RESP_DEVICE_INFO : MAPLE_RESP_ALL_STATUS, from, self, 28));
+        return 1;
+    case MAPLE_CMD_RESET:
+    case MAPLE_CMD_SHUTDOWN:
+        mic_stop();
+        s_micGain = 15;
+        response(recv, MAPLE_RESP_ACK, from, self, 0);
+        return 1;
+    case MAPLE_CMD_MIC_CONTROL:
+        if (words < 2 || mem_read32(dataAddr) != MAPLE_FUNC_MICROPHONE)
+        {
+            response(recv, MAPLE_RESP_UNKNOWN_FUNC, from, self, 0);
+            return 1;
+        }
+        sub = mem_read8(dataAddr + 4);
+        value = mem_read8(dataAddr + 5);
+        switch (sub)
+        {
+        case 1:
+        {
+            s16 pcm[MIC_READ_MAX];
+            u32 n = mic_read(pcm);
+            s_micGain = (int)value;
+            d = response(recv, MAPLE_RESP_DATA, from, self, 2 + (mic_ulaw() ? n / 4 : n / 2));
+            mem_write32(d, MAPLE_FUNC_MICROPHONE);
+            mem_write8(d + 4, (u8)((mic_sampling() ? 4 : 0) | (mic_ulaw() ? 2 : 0) | (mic_rate8k() ? 1 : 0)));
+            mem_write8(d + 5, (u8)s_micGain);
+            mem_write8(d + 6, 0);
+            mem_write8(d + 7, (u8)n);
+            for (i = 0; i < n; i++)
+            {
+                if (mic_ulaw()) mem_write8(d + 8 + i, mic_ulaw_of(pcm[i]));
+                else mem_write16(d + 8 + i * 2, (u16)pcm[i]);
+            }
+            return 1;
+        }
+        case 2:
+        {
+            int rate8k = ((value >> 2) & 3) == 1, ulaw = (value & 3) == 1;
+            if (!(value & 0x80)) mic_stop();
+            else if (!mic_sampling() || rate8k != mic_rate8k() || ulaw != mic_ulaw())
+            {
+                mic_start(rate8k, ulaw);
+                if (!s_micSeen) LOG_INFO("[maple] the game samples the microphone: %s Hz, %s", rate8k ? "8000" : "11025", ulaw ? "u-law" : "16-bit");
+                s_micSeen = 1;
+            }
+            response(recv, MAPLE_RESP_ACK, from, self, 0);
+            return 1;
+        }
+        case 3:
+            s_micGain = (int)value;
+        case 4:
+        case 5:
+        case 0xFC:
+            response(recv, MAPLE_RESP_ACK, from, self, 0);
+            return 1;
+        }
+        break;
+    }
+    if (s_logged < 16)
+    {
+        s_logged++;
+        LOG_WARN("[maple] microphone: unhandled command %u (subcommand %u, value %02X)", cmd, sub, value);
+    }
+    response(recv, cmd == MAPLE_CMD_MIC_CONTROL ? MAPLE_RESP_UNKNOWN_FUNC : MAPLE_RESP_UNKNOWN_CMD, from, self, 0);
+    return 1;
+}
+
 static void keyboard_info(u32 data)
 {
     mem_write32(data + 0, MAPLE_FUNC_KEYBOARD);
@@ -655,14 +847,16 @@ static int device_command(int port, u32 frame, u32 dataAddr, u32 recv)
 {
     const MaplePad *pad = &s_pads[port];
     u32 cmd = frame & 0xFF, to = (frame >> 8) & 0xFF, from = (frame >> 16) & 0xFF, words = frame >> 24;
-    u32 self = (u32)(port << 6) | 0x20 | (port == maple_controller1_port() ? 0x01 : 0) | (s_rumblePlugged ? 0x02 : 0);
+    int mic = s_micPlugged && port == maple_controller1_port();
+    u32 self = (u32)(port << 6) | 0x20 | (vmu_card_of_port(port) >= 0 ? 0x01 : 0) | (s_rumblePlugged || mic ? 0x02 : 0);
     if (g_machine == MACHINE_NAOMI) return port == 0 ? mie_command(frame, dataAddr, recv) : 0;
     if (g_machine == MACHINE_ATOMISWAVE) return aw_pad_command(port, frame, dataAddr, recv);
     if (port == s_kbPort) return keyboard_command(port, frame, dataAddr, recv);
     if (!pad->connected) return 0;
     if ((to & 0x20) == 0)
     {
-        if (port == maple_controller1_port() && (to & 0x1F) == 0x01) return vmu_command(port, cmd, from, dataAddr, words, recv);
+        if ((to & 0x1F) == 0x01 && vmu_card_of_port(port) >= 0) return vmu_command(port, vmu_card_of_port(port), cmd, from, dataAddr, words, recv);
+        if (mic && (to & 0x1F) == 0x02) return microphone_command(port, cmd, from, dataAddr, words, recv);
         if (s_rumblePlugged && (to & 0x1F) == 0x02) return rumble_command(port, cmd, from, dataAddr, words, recv);
         return 0;
     }
@@ -746,7 +940,8 @@ void maple_vblank(void)
 void maple_init(void)
 {
     s_evDone = sched_register("maple_dma", dma_done, NULL);
-    maple_vmu_format(s_vmu);
+    int c;
+    for (c = 0; c < VMU_CARDS; c++) maple_vmu_format(s_vmu[c]);
 }
 
 void maple_reset(void)
@@ -760,8 +955,13 @@ void maple_reset(void)
     s_pads[0].connected = 1;
     s_logged = 0;
     s_kbSeen = 0;
+    s_micSeen = 0;
+    s_micGain = 15;
+    mic_reset();
     s_kbModifiers = 0;
     memset(s_kbKeys, 0, sizeof(s_kbKeys));
     memset(s_rumble, 0, sizeof(s_rumble));
+    memset(s_lcd, 0, sizeof(s_lcd));
+    for (i = 0; i < VMU_CARDS; i++) s_lcdShown[i] = 0;
     for (i = 0; i < 4; i++) s_rumble[i].ast = 19;
 }

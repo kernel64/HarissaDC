@@ -176,6 +176,8 @@ static IDirect3DPixelShader9 *pixel_shader(IDirect3DDevice9 *dev, int smooth, in
     return s_ps[key];
 }
 
+int g_xb_display_43;
+
 static float s_rectX, s_rectY, s_rectW = UI_WIDTH, s_rectH = UI_HEIGHT;
 
 int g_xb_auto_rotate;
@@ -188,14 +190,14 @@ void xb_display_rect(float *x, float *y, float *w, float *h)
     *h = s_rectH;
 }
 
-static int s_view43;
+static int s_view;
 static float s_viewU0, s_viewU1 = 1.0f;
 
-void xb_display_view(int as43, float u0, float u1)
+void xb_display_view(int view, float u0, float u1)
 {
-    s_view43 = as43;
-    s_viewU0 = as43 ? u0 : 0.0f;
-    s_viewU1 = as43 ? u1 : 1.0f;
+    s_view = view;
+    s_viewU0 = view == XB_VIEW_43_PART ? u0 : 0.0f;
+    s_viewU1 = view == XB_VIEW_43_PART ? u1 : 1.0f;
 }
 
 static void fill_sides(IDirect3DDevice9 *dev, float x0, float w)
@@ -263,7 +265,21 @@ void xb_display_draw(IDirect3DDevice9 *dev, IDirect3DTexture9 *tex, int srcW, in
     h = UI_HEIGHT * zoom;
     rot = cfg->rotate == 0 || cfg->rotate == 90 || cfg->rotate == 270 ? cfg->rotate : g_xb_auto_rotate;
     if (rot) w = h * 3.0f / 4.0f;
-    else w = cfg->aspect || (!s_view43 && td.Width * 9 >= td.Height * 15) ? UI_WIDTH * zoom : h * 4.0f / 3.0f;
+    else w = cfg->aspect || s_view == XB_VIEW_WIDE ? UI_WIDTH * zoom : h * 4.0f / 3.0f;
+    if (g_xb_display_43) w = rot ? w * 4.0f / 3.0f : UI_WIDTH * zoom;
+    {
+        static UINT lastW, lastH;
+        static int lastShape = -1;
+        int shape = rot ? 2 : w >= UI_WIDTH * zoom - 0.5f ? 1 : 0;
+        if (td.Width != lastW || td.Height != lastH || shape != lastShape)
+        {
+            lastW = td.Width;
+            lastH = td.Height;
+            lastShape = shape;
+            LOG_INFO("[display] picture %ux%u (%d lines) shown %s", td.Width, td.Height, srcLines,
+                     shape == 2 ? "3:4" : g_xb_display_43 ? "4:3, the whole 4:3 display" : shape == 1 ? "full width" : "4:3");
+        }
+    }
     x0 = (UI_WIDTH - w) * 0.5f + cfg->posX;
     y0 = (UI_HEIGHT - h) * 0.5f + cfg->posY;
     s_rectX = x0;

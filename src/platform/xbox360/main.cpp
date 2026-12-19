@@ -15,6 +15,7 @@
 #include "xb_audio.h"
 #include "xb_codemem.h"
 #include "xb_diag.h"
+#include "xb_display.h"
 #include "xb_emu.h"
 #include "xb_fs.h"
 #include "xb_log.h"
@@ -92,6 +93,7 @@ int __cdecl main()
     IDirect3D9 *d3d;
     IDirect3DDevice9 *dev = NULL;
     D3DPRESENT_PARAMETERS pp;
+    XVIDEO_MODE mode;
     Config cfg;
     int quit = 0;
     char path[CONFIG_PATH_MAX];
@@ -111,7 +113,12 @@ int __cdecl main()
     if (cfg.raTest) XbRaSelfTest();
 
     d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    XGetVideoMode(&mode);
+    g_xb_display_43 = cfg.display == CONFIG_DISPLAY_43 || (cfg.display == CONFIG_DISPLAY_AUTO && !mode.fIsWideScreen);
+    LOG_INFO("[main] display %ux%u, %s%s", mode.dwDisplayWidth, mode.dwDisplayHeight, mode.fIsWideScreen ? "16:9" : "4:3",
+             g_xb_display_43 ? ": the picture fills a 4:3 display" : "");
     ZeroMemory(&pp, sizeof(pp));
+    if (g_xb_display_43) pp.Flags = D3DPRESENTFLAG_NO_LETTERBOX;
     pp.BackBufferWidth = UI_WIDTH;
     pp.BackBufferHeight = UI_HEIGHT;
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;

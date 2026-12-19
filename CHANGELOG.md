@@ -1,5 +1,33 @@
 # Changes
 
+## 0.5.2 (2026-12-19)
+
+**New**
+
+- **The Dreamcast microphone**: games made for it (Seaman, Alien Front Online, Planet Ring) get a microphone in slot B of controller 1 (in place of its vibration pack), from an Xbox 360 headset plugged into a controller, a USB microphone plugged into the console (karaoke microphones, many PC USB headsets) or a Kinect. Settings > Advanced > Microphone: Auto (the default: headset, then USB, then Kinect, in the games made for it), Off, or one source for any game. The sound only goes to the game. Tested with a Kinect and a USB headset; the Xbox 360 headset is untested (no headset here).
+- **The memory card's screen on the TV**: the little screen of each controller's memory card (VMU) can be shown in the side bars of the 4:3 picture, players 1-2 at the top, 3-4 at the bottom (Settings > Interface > Memory card screen, off by default). Save states keep it.
+- **Eight save state slots per game** instead of four (pause menu and the in-game slot shortcut). Your states in slots 1-4 are kept.
+- **Consoles set to a 4:3 display**: the picture now fills the screen instead of sitting between black bands. `display=auto|4:3|16:9` in harissadc.ini overrides the console's setting.
+- **Emulated CPU speed** (Settings > Advanced): Auto, or 100% down to 30%. It replaces "Fewer frames when slow". Auto, the default, slows the Dreamcast's CPU only when a game known to gain from it falls behind. For another slow game, try 90%, 80%...: some run faster, others play in slow motion. It can be changed while playing and saved per game.
+
+**Faster**
+
+- **Sakura Taisen 4**: its battles at 54-60 fps (39-53 before).
+- **Garou / Fatal Fury: Mark of the Wolves**: about 59 fps on average in its intro and its fights; the heaviest scene of the intro runs at about 40.
+
+**Fixed**
+
+- **Garou / Fatal Fury: Mark of the Wolves**: no longer stays minutes on the SNK logo.
+- **Garou / Fatal Fury: Mark of the Wolves** (Japan and USA): the shadows under the players no longer blink; they are see-through and always there.
+- **Street Fighter III: Double Impact** and other games drawing 240-line pictures: shown 4:3 at full height instead of squashed across the screen.
+- **Games that ask for the Dreamcast's menu** (Seaman when you answer "No" to a new habitat): back to the game list instead of a frozen screen.
+
+**Known issues**
+
+- Arcade games that need a network server (Dragon Treasure 3...) stop and wait for it; the trackball games (Bass Fishing Challenge, Wai Wai Drive) have no trackball yet.
+- The Atomiswave versions of the wheel and light gun games (Maximum Speed, Faster Than Speed, Sports Shooting USA, Ranger Mission...) are not checked on a console yet.
+- Looney Tunes: Space Race's races, Unreal Tournament, Dragon Riders and Test Drive Le Mans stay below 60 fps in their heaviest scenes.
+
 ## 0.5.1 (2026-12-11)
 
 **New**

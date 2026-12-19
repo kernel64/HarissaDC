@@ -65,6 +65,9 @@ void holly_ext(int bit, int level)
 
 static u32 dma_cycles(u32 bytes) { return 200 + bytes / 4; }
 
+int g_holly_ch2_end_now;
+static void ch2_done(void *, u32);
+
 static void ch2_dma(void)
 {
     u32 dst = REG(SB_C2DSTAT), len = REG(SB_C2DLEN), src = g_dmac.sar[2], i;
@@ -93,7 +96,8 @@ static void ch2_dma(void)
     g_dmac.dmatcr[2] = 0;
     g_dmac.chcr[2] |= 2;
     REG(SB_C2DLEN) = 0;
-    sched_after(s_evCh2, dma_cycles(len));
+    if (g_holly_ch2_end_now) ch2_done(NULL, 0);
+    else sched_after(s_evCh2, dma_cycles(len));
 }
 
 static void ch2_done(void *, u32)

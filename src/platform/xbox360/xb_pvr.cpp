@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mohamed Aymen
 // SPDX-License-Identifier: GPL-2.0-only
 #include "xb_pvr.h"
+#include "xb_display.h"
 
 #include <xgraphics.h>
 #include <math.h>
@@ -57,6 +58,7 @@ struct TexEntry
     IDirect3DTexture9 *tex;
     u32 stamp, vramOff, vramBytes, bytes;
     u32 *pixels;
+    u64 content;
 };
 
 struct FrameSlot
@@ -67,6 +69,7 @@ struct FrameSlot
     f32 scale;
     f32 viewU0, viewU1;
     int view43;
+    int wide;
     u32 lastUse;
     IDirect3DTexture9 *tex;
     int taW, taH;
@@ -80,6 +83,7 @@ struct Retired
 {
     IDirect3DTexture9 *tex;
     DWORD fence;
+    int pool;
 };
 
 static IDirect3DDevice9 *s_dev;
@@ -335,18 +339,51 @@ static IDirect3DPixelShader9 *pixel_shader(u32 key)
     return s_ps[key];
 }
 
-static void retire(IDirect3DTexture9 *t)
+#define POOL_SIDES 5
+#define POOL_MAX 2560
+#define POOL_MAX_BYTES (20u << 20)
+static IDirect3DTexture9 *s_pool[POOL_SIDES * POOL_SIDES][POOL_MAX];
+static u32 s_poolCount[POOL_SIDES * POOL_SIDES], s_poolBytes;
+static u32 s_statSame, s_statPooled, s_statCreated;
+
+static int pool_of(u32 w, u32 h)
+{
+    u32 x = 0, y = 0;
+    while ((8u << x) < w) x++;
+    while ((8u << y) < h) y++;
+    return x < POOL_SIDES && y < POOL_SIDES ? (int)(y * POOL_SIDES + x) : -1;
+}
+
+static u32 pool_bytes(int pool)
+{
+    u32 w = 8u << (pool % POOL_SIDES), h = 8u << (pool / POOL_SIDES);
+    return ((w < 32 ? 32 : w) * h * 4 + 4095) & ~4095u;
+}
+
+static void retired_free(const Retired *r)
+{
+    int p = r->pool;
+    if (p >= 0 && s_poolCount[p] < POOL_MAX && s_poolBytes + pool_bytes(p) <= POOL_MAX_BYTES)
+    {
+        s_pool[p][s_poolCount[p]++] = r->tex;
+        s_poolBytes += pool_bytes(p);
+    }
+    else r->tex->Release();
+}
+
+static void retire(IDirect3DTexture9 *t, int pool = -1)
 {
     if (!t) return;
     if (s_retiredCount == RETIRE_MAX)
     {
         u32 i;
         s_dev->BlockUntilIdle();
-        for (i = 0; i < s_retiredCount; i++) s_retired[i].tex->Release();
+        for (i = 0; i < s_retiredCount; i++) retired_free(&s_retired[i]);
         s_retiredCount = 0;
     }
     s_retired[s_retiredCount].tex = t;
     s_retired[s_retiredCount].fence = 0;
+    s_retired[s_retiredCount].pool = pool;
     s_retiredCount++;
 }
 
@@ -355,7 +392,7 @@ static void retire_poll(void)
     u32 i, j = 0;
     for (i = 0; i < s_retiredCount; i++)
     {
-        if (s_retired[i].fence && !s_dev->IsFencePending(s_retired[i].fence)) s_retired[i].tex->Release();
+        if (s_retired[i].fence && !s_dev->IsFencePending(s_retired[i].fence)) retired_free(&s_retired[i]);
         else s_retired[j++] = s_retired[i];
     }
     s_retiredCount = j;
@@ -393,13 +430,30 @@ static void pixels_free(TexEntry *e)
     s_pixBytes -= e->bytes;
 }
 
+static int entry_pool(const TexEntry *e)
+{
+    return pool_of(8u << ((e->sizeBits >> 3) & 7), 8u << (e->sizeBits & 7));
+}
+
+static u64 pixels_hash(const u32 *p, u32 n)
+{
+    u64 h = 0xCBF29CE484222325ull;
+    u32 i;
+    for (i = 0; i < n; i += 2)
+    {
+        h = (h ^ *(const u64 *)(p + i)) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    return h | 1;
+}
+
 static void texture_cache_clear(void)
 {
     u32 i;
     for (i = 0; i < TEX_SLOTS; i++)
         if (s_tex[i].used)
         {
-            retire(s_tex[i].tex);
+            retire(s_tex[i].tex, entry_pool(&s_tex[i]));
             pixels_free(&s_tex[i]);
             s_tex[i].used = 0;
         }
@@ -514,6 +568,10 @@ void xb_pvr_render_stats(f64 *decodeMs, f64 *opaqueMs, f64 *transMs, u32 *frames
         LOG_INFO("[xenos] texture decodes per frame: %.1f partial (%.1f pages), %.1f whole (%.1f big, %.1f with too much written)",
                  s_statPartial / (f64)s_rFrames, s_statPages / (f64)s_rFrames, s_statFull / (f64)s_rFrames, s_statFullBig / (f64)s_rFrames,
                  s_statFallback / (f64)s_rFrames);
+    if (s_rFrames)
+        LOG_INFO("[xenos] textures per frame: %.1f decoded again unchanged, %.1f in a texture kept, %.1f created", s_statSame / (f64)s_rFrames,
+                 s_statPooled / (f64)s_rFrames, s_statCreated / (f64)s_rFrames);
+    s_statSame = s_statPooled = s_statCreated = 0;
     s_statPartial = s_statFull = s_statFullBig = s_statPages = s_statFallback = 0;
     if (s_rFrames && s_hugeFrames) LOG_INFO("[xenos] %u of %u frames with 1/W beyond 1e6 (up to %g)", s_hugeFrames, (u32)s_rFrames, s_hugeMax);
     s_hugeFrames = 0;
@@ -591,6 +649,8 @@ static EMU_NOINLINE IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp)
     TexEntry *e = NULL;
     TexDesc d;
     D3DLOCKED_RECT lr;
+    const int pool = pool_of(w, h);
+    u64 content = 0;
     if (indexed) tcw &= fmt == 5 ? ~(63u << 21) : ~(3u << 25);
     palGen = indexed ? 1 : fmt >= 5 ? palette_key(tcw, fmt) : 0;
     hash = (tcw * 2654435761u ^ sizeBits * 40503u) & (TEX_SLOTS - 1);
@@ -654,9 +714,22 @@ static EMU_NOINLINE IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp)
                 return e->tex;
             }
         }
+        if (!src && pool >= 0 && tex_decode(&d, g_vram, s_palette, s_decode) == 0)
+        {
+            content = pixels_hash(s_decode, w * h);
+            if (e->used && e->content == content)
+            {
+                e->vramBytes = texture_bytes(tcw, w, h, strideWidth);
+                e->stamp = stamp;
+                s_statSame++;
+                s_texDecodes++;
+                s_texDecodeTicks += prof_ticks() - t0;
+                return e->tex;
+            }
+        }
         if (e->used)
         {
-            retire(e->tex);
+            retire(e->tex, entry_pool(e));
             s_texBytes -= e->bytes;
             s_texCount--;
             if (!src) pixels_free(e);
@@ -664,7 +737,7 @@ static EMU_NOINLINE IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp)
         e->used = 0;
         if (!src)
         {
-            if (tex_decode(&d, g_vram, s_palette, s_decode) != 0) return NULL;
+            if (!content && tex_decode(&d, g_vram, s_palette, s_decode) != 0) return NULL;
             src = s_decode;
             s_statFull++;
             if (w * h >= PIX_MIN_TEXELS) s_statFullBig++;
@@ -679,11 +752,18 @@ static EMU_NOINLINE IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp)
             }
         }
         t1 = prof_ticks();
-        if (FAILED(s_dev->CreateTexture(w, h, 1, 0, D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, &e->tex, NULL)) || !e->tex)
+        if (pool >= 0 && s_poolCount[pool])
+        {
+            e->tex = s_pool[pool][--s_poolCount[pool]];
+            s_poolBytes -= pool_bytes(pool);
+            s_statPooled++;
+        }
+        else if (FAILED(s_dev->CreateTexture(w, h, 1, 0, D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, &e->tex, NULL)) || !e->tex)
         {
             pixels_free(e);
             return NULL;
         }
+        else s_statCreated++;
         if (SUCCEEDED(e->tex->LockRect(0, &lr, NULL, 0)))
         {
             for (y = 0; y < h; y++) memcpy((u8 *)lr.pBits + y * lr.Pitch, src + y * w, w * 4);
@@ -697,6 +777,7 @@ static EMU_NOINLINE IDirect3DTexture9 *get_texture_inner(u32 tcw, u32 tsp)
     e->tcw = tcw;
     e->sizeBits = sizeBits;
     e->palGen = palGen;
+    e->content = content;
     e->vramOff = (tcw & 0x1FFFFF) << 3;
     e->vramBytes = texture_bytes(tcw, w, h, strideWidth);
     e->stamp = stamp;
@@ -2505,6 +2586,7 @@ static void render_frame(void)
         slot->xScale = s_xScale;
         slot->xOff = s_xOff;
         slot->view43 = view43;
+        slot->wide = wide > 1.0f;
         slot->viewU0 = reveal > 1.0f && view43 ? (1.0f - s_xOff) * 0.5f : 0.0f;
         slot->viewU1 = reveal > 1.0f && view43 ? (1.0f + s_xOff) * 0.5f : 1.0f;
         slot->fence = g_xb_fb_readback ? s_dev->InsertFence() : 0;
@@ -3024,10 +3106,11 @@ int xb_pvr_display_view(IDirect3DTexture9 *tex, f32 *u0, f32 *u1)
 {
     *u0 = 0.0f;
     *u1 = 1.0f;
-    if (!tex || !s_shown || s_shown->tex != tex || !s_shown->view43) return 0;
+    if (!tex || !s_shown || s_shown->tex != tex) return XB_VIEW_43;
+    if (!s_shown->view43) return s_shown->wide ? XB_VIEW_WIDE : XB_VIEW_43;
     *u0 = s_shown->viewU0;
     *u1 = s_shown->viewU1;
-    return 1;
+    return XB_VIEW_43_PART;
 }
 
 int xb_pvr_display_size(IDirect3DTexture9 *tex, int *w, int *h, f32 *scale)

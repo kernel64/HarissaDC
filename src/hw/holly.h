@@ -52,6 +52,8 @@ u32 holly_reg(u32 addr);
 void holly_set_reg(u32 addr, u32 value);
 void holly_late_init(void);
 
+extern int g_holly_ch2_end_now;
+
 #define SB_C2DSTAT 0x005F6800
 #define SB_C2DLEN  0x005F6804
 #define SB_C2DST   0x005F6808

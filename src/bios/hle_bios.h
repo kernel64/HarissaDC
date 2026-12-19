@@ -18,6 +18,7 @@ int hle_bios_in_ram(void);
 int hle_bios_first_event(void);
 void hle_bios_after_load(void);
 int hle_bios_boot_status(void);
+int hle_bios_menu_requested(void);
 
 void hle_descramble(const u8 *src, u8 *dst, u32 size);
 void hle_scramble(const u8 *src, u8 *dst, u32 size);

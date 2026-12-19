@@ -27,6 +27,7 @@ int disc_info_read_file(const char *path, DiscInfo *out);
 #define DISC_INFO_USES_WINDOWS_CE 1u
 
 int disc_info_uses_wince(const char *path, const DiscInfo *info);
+int disc_info_uses_mic(const DiscInfo *info);
 void disc_info_region(const DiscInfo *info, char *out, int size);
 
 int disc_info_console_region(const DiscInfo *info);

@@ -20,6 +20,7 @@
 #include "../../hw/aica.h"
 #include "../../hw/arm7_jit.h"
 #include "../../hw/cdda.h"
+#include "../../hw/holly.h"
 #include "../../hw/cheat.h"
 #include "../../hw/dreamcast.h"
 #include "../../hw/flash.h"
@@ -48,9 +49,11 @@
 #include "xb_fs.h"
 #include "xb_log.h"
 #include "xb_menu.h"
+#include "xb_mic.h"
 #include "xb_pad.h"
 #include "xb_pvr.h"
 #include "../../hw/widescreen.h"
+#include "../../hw/game_patch.h"
 #include "xb_ra.h"
 #include "xb_naomi.h"
 #include "xb_sampler.h"
@@ -371,6 +374,8 @@ static const char *const s_lateRenderWait[] = {
     "radirgyn",
     "MK-5118650",
     "T15123N",
+    "T44306N",
+    "T3108M",
 };
 
 static const char *const s_presentLateList[] = {
@@ -411,6 +416,8 @@ static const char *const s_fbReadback[] = {
 static const char *const s_slowCpuWhenBehind[] = {
     "T40203N",
     "T15113N",
+    "T44306N",
+    "T3108M",
 };
 
 static const char *const s_noSlowCpuWhenBehind[] = {
@@ -503,13 +510,22 @@ static const WideProfile s_wideProfile[] = {
 
 static char s_arcadeTitle[33], s_arcadeSet[32];
 
+static int vmu_screens_on(const Config *c)
+{
+    int p;
+    if (g_machine != MACHINE_DREAMCAST) return 0;
+    for (p = 0; p < PAD_PLAYERS; p++)
+        if (c->vmuScreen[p] > 0 && c->vmuScreen[p] <= 4) return 1;
+    return 0;
+}
+
 static int wide_mode_of(const Config *c, const DiscInfo *info)
 {
     const WidePatch *patch = s_arcadeTitle[0] ? wide_patch_find_arcade(s_arcadeTitle, s_arcadeSet[0] ? s_arcadeSet : NULL)
                                               : wide_patch_find(info);
     int mode = WIDE_OFF;
     size_t k;
-    if (!c->gpuRender || c->aspect) mode = WIDE_OFF;
+    if (!c->gpuRender || c->aspect || g_xb_display_43 || vmu_screens_on(c)) mode = WIDE_OFF;
     else if (c->widescreen == CONFIG_WIDE_REVEAL) mode = WIDE_REVEAL;
     else if (c->widescreen == CONFIG_WIDE_ANAMORPHIC) mode = WIDE_ANAMORPHIC;
     else if (c->widescreen == CONFIG_WIDE_AUTO && patch) mode = WIDE_ANAMORPHIC;
@@ -611,6 +627,19 @@ static u32 tmu_work_pr_of(const char *product)
     return 0;
 }
 
+static const char *const s_ch2EndNow[] = {
+    "T44306N",
+    "T3108M",
+};
+
+static int ch2_end_now_of(const char *product)
+{
+    size_t k;
+    for (k = 0; k < sizeof(s_ch2EndNow) / sizeof(s_ch2EndNow[0]); k++)
+        if (!strcmp(product, s_ch2EndNow[k])) return 1;
+    return 0;
+}
+
 static int no_tmu_poll_skip_of(const char *product)
 {
     size_t k;
@@ -627,6 +656,7 @@ static int arcade_conversion(const char *product)
 static const char *const s_mmuSqOnly[] = {
     "T38706M",
     "MK-51060",
+    "HDR-0191",
 };
 
 static int mmu_sq_only_of(const char *product)
@@ -697,6 +727,93 @@ static void draw_gun_sight(void)
     draw_sight(s_gunX, s_gunY, D3DCOLOR_ARGB(230, 255, 60, 60));
 }
 
+#define VMU_DOT 3
+#define VMU_TEX_W (VMU_LCD_W * VMU_DOT)
+#define VMU_TEX_H (VMU_LCD_H * VMU_DOT)
+#define VMU_CASE 6.0f
+#define VMU_TEX43_W 128
+#define VMU_TEX43_H (VMU_LCD_H * 2)
+static IDirect3DTexture9 *s_vmuTex[VMU_CARDS][2];
+static int s_vmuCur[VMU_CARDS] = { -1, -1, -1, -1 };
+static u32 s_vmuNumber[VMU_CARDS];
+
+static int vmu_fill(IDirect3DDevice9 *dev, int card, int i, const u8 *lcd)
+{
+    const u32 dark = 0xFF1C2620u, off = 0xFF92A684u, gap = 0xFF9CB28Cu;
+    IDirect3DTexture9 **tex = &s_vmuTex[card][i];
+    D3DLOCKED_RECT lr;
+    const int w = g_xb_display_43 ? VMU_TEX43_W : VMU_TEX_W, h = g_xb_display_43 ? VMU_TEX43_H : VMU_TEX_H;
+    int x, y;
+    if (!*tex && FAILED(dev->CreateTexture(w, h, 1, 0, D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, tex, NULL)))
+    {
+        *tex = NULL;
+        return 0;
+    }
+    if (FAILED((*tex)->LockRect(0, &lr, NULL, 0))) return 0;
+    for (y = 0; y < h; y++)
+    {
+        u32 *d = (u32 *)((u8 *)lr.pBits + y * lr.Pitch);
+        const u8 *row = lcd + (y * VMU_LCD_H / h) * (VMU_LCD_W / 8);
+        int gapRow = !g_xb_display_43 && y % VMU_DOT == VMU_DOT - 1;
+        for (x = 0; x < w; x++)
+        {
+            int dot = x * VMU_LCD_W / w;
+            if (gapRow || (!g_xb_display_43 && x % VMU_DOT == VMU_DOT - 1)) d[x] = gap;
+            else d[x] = (row[dot >> 3] >> (7 - (dot & 7)) & 1) ? dark : off;
+        }
+    }
+    (*tex)->UnlockRect(0);
+    return 1;
+}
+
+static void draw_vmu_screens(IDirect3DDevice9 *dev, const Config *cfg)
+{
+    const float bar = (UI_WIDTH - UI_HEIGHT * 4.0f / 3.0f) * 0.5f;
+    const float w = (float)(g_xb_display_43 ? VMU_TEX43_W : VMU_TEX_W), h = (float)(g_xb_display_43 ? VMU_TEX43_H : VMU_TEX_H);
+    const float caseY = g_xb_display_43 ? 4.0f : VMU_CASE, caseX = g_xb_display_43 ? caseY * 4.0f / 3.0f : VMU_CASE;
+    const float side = g_xb_display_43 ? UI_SAFE_X + caseX + w * 0.5f : bar * 0.5f;
+    const float step = h + caseY * 2 + 10.0f;
+    const int seen = g_xb_display_43 ? 190 : 255, caseSeen = g_xb_display_43 ? 150 : 235;
+    static int logged;
+    int inCorner[5] = { 0, 0, 0, 0, 0 }, c;
+    if (!vmu_screens_on(cfg)) return;
+    for (c = 0; c < VMU_CARDS; c++)
+    {
+        u8 lcd[VMU_LCD_BYTES];
+        int corner = config_vmu_corner(c, cfg->vmuScreen[c]);
+        float x, y;
+        u32 n;
+        if (corner < 1 || corner > 4 || !maple_vmu_plugged(c)) continue;
+        n = maple_vmu_lcd(c, lcd);
+        if (!n) continue;
+        if (n != s_vmuNumber[c] || s_vmuCur[c] < 0)
+        {
+            int next = s_vmuCur[c] < 0 ? 0 : s_vmuCur[c] ^ 1;
+            if (!vmu_fill(dev, c, next, lcd)) continue;
+            s_vmuCur[c] = next;
+            s_vmuNumber[c] = n;
+        }
+        if (!logged)
+        {
+            logged = 1;
+            LOG_INFO("[vmu] memory card screens %s", g_xb_display_43 ? "over the picture's corners (4:3 display)" : "in the side bars");
+        }
+        x = (corner == 1 || corner == 3 ? side : UI_WIDTH - side) - w * 0.5f;
+        if (corner <= 2)
+        {
+            y = UI_SAFE_Y + caseY + inCorner[corner] * step;
+            if (corner == 2 && cfg->showFps)
+                y += cfg->showFps == 1 ? 32.0f + 10.0f : 14.0f + (cfg->showFps == 2 ? 3 : 5) * 17 * 1.35f + 10.0f;
+        }
+        else y = UI_HEIGHT - UI_SAFE_Y - caseY - h - inCorner[corner] * step;
+        inCorner[corner]++;
+        UiShadow(x - caseX, y - caseY, w + caseX * 2, h + caseY * 2, 8.0f, 10.0f, D3DCOLOR_ARGB(g_xb_display_43 ? 60 : 110, 0, 0, 0));
+        UiRoundRect(x - caseX, y - caseY, w + caseX * 2, h + caseY * 2, 8.0f, D3DCOLOR_ARGB(caseSeen, 46, 50, 58),
+                    D3DCOLOR_ARGB(caseSeen, 30, 33, 40));
+        UiImage(s_vmuTex[c][s_vmuCur[c]], x, y, w, h, 2.0f, D3DCOLOR_ARGB(seen, 255, 255, 255));
+    }
+}
+
 static DWORD s_rumbleStop[4];
 static int s_rumbleOn[4];
 
@@ -735,6 +852,11 @@ static void rumble_update(const Config *cfg)
         else if (s_rumbleOn[port] && (int)(GetTickCount() - s_rumbleStop[port]) >= 0)
             rumble_motors(port, 0);
     }
+}
+
+static int mic_wanted(const Config *cfg, const DiscInfo *info)
+{
+    return g_machine == MACHINE_DREAMCAST && cfg->mic != 1 && (cfg->mic >= 2 || disc_info_uses_mic(info));
 }
 
 static void rumble_stop_all(void)
@@ -794,6 +916,13 @@ static void draw_picture(IDirect3DDevice9 *dev, IDirect3DTexture9 *tex, const Co
     f32 u0, u1;
     if (!tex) return;
     xb_display_view(xb_pvr_display_view(tex, &u0, &u1), u0, u1);
+    if (vmu_screens_on(cfg))
+    {
+        static Config shown;
+        shown = *cfg;
+        shown.aspect = 0;
+        cfg = &shown;
+    }
     xb_display_draw(dev, tex, (int)(xWords * 4 / bpp), (int)(interlaced ? lines * 2 : lines), cfg);
 }
 
@@ -872,7 +1001,9 @@ static int run_frame_guarded(char *crash, int crashSize)
 }
 
 static char s_vmuPath[96];
+static char s_vmuPathOf[VMU_CARDS][96];
 static int s_vmuShared;
+static char s_vmuFolder[64];
 
 static void vmu_choose_card(const char *gameFolder, int shared)
 {
@@ -908,7 +1039,8 @@ static int vmu_read_file(const char *path, u8 *data)
     return got == VMU_SIZE ? 0 : -1;
 }
 
-static void vmu_save(void);
+static void vmu_save_card(int card);
+#define vmu_save() vmu_save_card(0)
 
 static int vmu_from_shared_card(const char *title)
 {
@@ -935,6 +1067,8 @@ static void vmu_load(const char *gameFolder, int shared, const char *title)
     int size;
     vmu_choose_card(gameFolder, shared);
     s_vmuShared = shared || !gameFolder || !gameFolder[0];
+    _snprintf(s_vmuFolder, sizeof(s_vmuFolder), "%s", s_vmuShared ? "" : gameFolder);
+    s_vmuFolder[sizeof(s_vmuFolder) - 1] = 0;
     _snprintf(tmp, sizeof(tmp), "%s.tmp", s_vmuPath);
     tmp[sizeof(tmp) - 1] = 0;
     size = vmu_file_size(s_vmuPath);
@@ -977,6 +1111,50 @@ static void vmu_after_state_load(void)
     maple_vmu_load(card);
     vmu_save();
     LOG_INFO("[emu] VMU: the state's card (the one before kept as %s)", bak);
+}
+
+static void vmu_plug_extra(const Config *cfg, int newGame)
+{
+    int c;
+    for (c = 1; c < VMU_CARDS; c++)
+    {
+        int want = !newGame && g_machine == MACHINE_DREAMCAST && cfg->vmuScreen[c] > 0 && cfg->vmuScreen[c] <= 4;
+        if (want && !maple_vmu_plugged(c))
+        {
+            static u8 data[VMU_SIZE];
+            char name[48];
+            if (s_vmuFolder[0])
+            {
+                _snprintf(name, sizeof(name), "%.35s_p%d.bin", s_vmuFolder, c + 1);
+                name[sizeof(name) - 1] = 0;
+                xb_fs_data_path(s_vmuPathOf[c], sizeof(s_vmuPathOf[c]), "saves\\vmu", name);
+            }
+            else
+            {
+                _snprintf(name, sizeof(name), "vmu_%c1.bin", 'a' + c);
+                xb_fs_data_path(s_vmuPathOf[c], sizeof(s_vmuPathOf[c]), "saves", name);
+            }
+            {
+                int ok = vmu_file_size(s_vmuPathOf[c]) == VMU_SIZE && vmu_read_file(s_vmuPathOf[c], data) == 0;
+                maple_vmu_load_of(c, ok ? data : NULL);
+                maple_vmu_plug(c, 1);
+                LOG_INFO("[emu] VMU of controller %d: %s%s", c + 1, s_vmuPathOf[c], ok ? "" : " (new, formatted)");
+            }
+        }
+        else if (!want && maple_vmu_plugged(c))
+        {
+            if (maple_vmu_take_dirty_of(c)) vmu_save_card(c);
+            maple_vmu_plug(c, 0);
+            LOG_INFO("[emu] VMU of controller %d taken out", c + 1);
+        }
+    }
+}
+
+static void vmu_save_dirty(void)
+{
+    int c;
+    for (c = 0; c < VMU_CARDS; c++)
+        if (maple_vmu_plugged(c) && maple_vmu_take_dirty_of(c)) vmu_save_card(c);
 }
 
 static char s_naomiSram[CONFIG_PATH_MAX], s_naomiEeprom[CONFIG_PATH_MAX], s_naomiMain[CONFIG_PATH_MAX], s_naomiCart[CONFIG_PATH_MAX];
@@ -1225,13 +1403,14 @@ static void naomi_nvram_save(void)
     }
 }
 
-static void vmu_save(void)
+static void vmu_save_card(int card)
 {
+    const char *path = card ? s_vmuPathOf[card] : s_vmuPath;
     char tmp[sizeof(s_vmuPath) + 4];
     HANDLE h;
     DWORD put = 0;
-    if (!s_vmuPath[0]) return;
-    _snprintf(tmp, sizeof(tmp), "%s.tmp", s_vmuPath);
+    if (!path[0]) return;
+    _snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     tmp[sizeof(tmp) - 1] = 0;
     h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE)
@@ -1239,25 +1418,25 @@ static void vmu_save(void)
         LOG_ERROR("[emu] cannot write %s", tmp);
         return;
     }
-    WriteFile(h, maple_vmu_image(), VMU_SIZE, &put, NULL);
+    WriteFile(h, maple_vmu_image_of(card), VMU_SIZE, &put, NULL);
     FlushFileBuffers(h);
     CloseHandle(h);
     if (put != VMU_SIZE)
     {
         DeleteFileA(tmp);
-        LOG_ERROR("[emu] VMU: %u of %u bytes written (disk full?), %s kept", (unsigned)put, VMU_SIZE, s_vmuPath);
+        LOG_ERROR("[emu] VMU: %u of %u bytes written (disk full?), %s kept", (unsigned)put, VMU_SIZE, path);
         return;
     }
-    DeleteFileA(s_vmuPath);
-    if (!MoveFileA(tmp, s_vmuPath))
+    DeleteFileA(path);
+    if (!MoveFileA(tmp, path))
     {
         LOG_ERROR("[emu] VMU: cannot rename %s", tmp);
         return;
     }
-    LOG_INFO("[emu] VMU saved: %s", s_vmuPath);
+    LOG_INFO("[emu] VMU saved: %s", path);
 }
 
-#define STATE_SLOTS 4
+#define STATE_SLOTS 8
 #define STATE_FILE_MAGIC 0x53544154u
 
 struct StateFileHeader
@@ -1376,7 +1555,7 @@ static int state_load(const char *gameFolder, int slot, int disc, char *error, i
         return -1;
     }
     buf = (u8 *)malloc(size);
-    if (maple_vmu_take_dirty()) vmu_save();
+    vmu_save_dirty();
     if (buf && file_io(h, buf, size, 0) == 0) r = dc_state_load(buf, size);
     CloseHandle(h);
     free(buf);
@@ -1816,8 +1995,10 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     int audioThread = 0;
     int slowCpuWhenBehind = 0;
     int slowCpuClimb = 0;
+    int cpuChoice = 0;
     int wince = 0;
     int gunPort = 0;
+    int micShown = XB_MIC_OFF;
     int rotateConv = 0, rotatePending = 0, rotateStreak = 0;
     double fps = 0, speed = 0;
     int result, useReal, outcome = XB_EMU_TO_LIST, quit = 0;
@@ -1951,6 +2132,8 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         g_sh4_jit_countdown_pc = countdown_loop_of(info.product);
         g_sh4_tmu_poll_skip = !no_tmu_poll_skip_of(info.product);
         g_sh4_tmu_work_pr = tmu_work_pr_of(info.product);
+        g_holly_ch2_end_now = ch2_end_now_of(info.product);
+        if (g_holly_ch2_end_now) LOG_INFO("[emu] texture uploads (ch2 DMA) end at once for this game");
         g_sh4_jit_wce_msg_poll = wce_msg_poll_of(info.product);
         wince = disc_info_uses_wince(disc, &info);
         slowCpuWhenBehind = slow_cpu_when_behind_of(&info, wince);
@@ -1979,6 +2162,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             extern int g_xb_pvr_late_wait;
             g_xb_pvr_late_wait = cfg.renderWait ? cfg.renderWait == 1 : late_render_wait_of(info.product);
         }
+        game_patch_set(game_patch_find(info.product), cfg.gamePatch);
         s_presentLate = cfg.renderOverlap ? cfg.renderOverlap == 1 : present_late_of(info.product);
         s_presentSkips = present_skips_of(info.product);
         {
@@ -2077,7 +2261,9 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         g_xb_orient = rotateConv && rotate_auto(&cfg);
     }
     if (naomiIndex >= 0 && rotate_auto(&cfg)) g_xb_auto_rotate = NAOMI_SET_ROTATE(naomiSet.flags) * 90;
-    dc_set_cpu_percent(cfg.sh4Clock > 0 ? cfg.sh4Clock : 100);
+    dc_set_cpu_percent(cfg.sh4Clock > 0 ? cfg.sh4Clock : cfg.slowCpu >= CONFIG_CPU_MIN ? cfg.slowCpu : 100);
+    cpuChoice = cfg.slowCpu;
+    if (cfg.slowCpu >= CONFIG_CPU_MIN) LOG_INFO("[emu] SH-4 at %d%% of its speed (the player's choice)", dc_cpu_percent());
     {
         extern int g_xb_trans_sort, g_xb_mod_vols, g_xb_trans_depth, g_xb_fog;
         g_xb_trans_sort = cfg.transSort;
@@ -2334,7 +2520,9 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     }
     dc_reset();
     xb_pvr_reset();
+    vmu_plug_extra(&cfg, 1);
     vmu_load(gameFolder, cfg.vmuShared, info.title);
+    vmu_plug_extra(&cfg, 0);
     cheats_load(&cfg, gameFolder[0] ? info.product : "", gameFolder);
     XbRaGameStart(disc);
     if (cfg.loadState)
@@ -2355,6 +2543,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     cyclesAtT0 = sched_now();
     XbPadGameStarts();
     maple_set_rumble_pack(cfg.rumble);
+    xb_mic_game(mic_wanted(&cfg, &info), cfg.mic);
     if (!vsync) dev->SetRenderState(D3DRS_PRESENTINTERVAL, D3DPRESENT_INTERVAL_IMMEDIATE);
     while (!quit)
     {
@@ -2545,6 +2734,16 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         }
         if (maple_keyboard_port() >= 0) keyboard_update(&cfg);
         rumble_update(&cfg);
+        {
+            int mic = xb_mic_frame(), dev = xb_mic_device();
+            if ((mic == XB_MIC_READY || mic == XB_MIC_ABSENT || mic == XB_MIC_UNSUPPORTED) && mic * 8 + dev != micShown &&
+                frames >= 300)
+            {
+                osd("%s", Tr(mic == XB_MIC_READY ? (dev == XB_MIC_DEV_HEADSET ? T_MIC_READY_HEADSET : dev == XB_MIC_DEV_USB ? T_MIC_READY_USB : T_MIC_READY)
+                             : cfg.mic == XB_MIC_SRC_KINECT ? T_MIC_ABSENT : T_MIC_NONE));
+                micShown = mic * 8 + dev;
+            }
+        }
         if (s_achOpen) openMenu = 1;
         if (openMenu)
         {
@@ -2559,6 +2758,8 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             { extern int g_xb_tex_filter; g_xb_tex_filter = cfg.texFilter; } { extern int g_xb_render_1x; g_xb_render_1x = cfg.renderScale == 1; }
             maple_set_rumble_pack(cfg.rumble);
             g_xb_widescreen = wide_mode_of(&cfg, &info);
+            vmu_plug_extra(&cfg, 0);
+            xb_mic_want(mic_wanted(&cfg, &info), cfg.mic);
             if (r == PAUSE_RESET)
             {
                 dc_reset();
@@ -2596,6 +2797,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             UiBegin(dev);
             if (tex) draw_picture(dev, tex, &cfg);
             if (tex && cfg.lightGun) draw_gun_sight();
+            draw_vmu_screens(dev, &cfg);
             if (tex && (g_machine == MACHINE_NAOMI || g_machine == MACHINE_ATOMISWAVE) && s_naomiInputs && (s_naomiInputs->flags & NAOMI_IN_GUN))
                 draw_naomi_sights();
             if (cfg.showFps)
@@ -2674,6 +2876,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         fpsFrames++;
         cheat_apply(s_cheats);
         wide_patch_apply();
+        game_patch_apply();
         XbRaFrame(cheat_active(s_cheats));
         if (cfg.raToast > 0 && frames == (u32)cfg.raToast) XbRaTestToast();
         if (cfg.achAt > 0 && frames == (u32)cfg.achAt) s_achOpen = 1;
@@ -2748,6 +2951,12 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             state_save(gameFolder, 1, discs.count > 1 ? discs.current : 0, error, sizeof(error)) != 0)
             LOG_ERROR("[emu] %s", error);
 
+        if (!useReal && hle_bios_menu_requested())
+        {
+            LOG_INFO("[emu] the game asked for the BIOS menu: back to the game list");
+            outcome = XB_EMU_TO_LIST;
+            break;
+        }
         if (frames == 1 && !useReal && hle_bios_boot_status() < 0)
         {
             message(dev, Tr(T_BOOT_FAILED), Tr(T_BOOT_FAILED_TEXT));
@@ -2828,7 +3037,13 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
                     LOG_INFO("[emu] picture turned %d degrees (the game draws for an upright screen)", want);
                 }
             }
-            if (cfg.sh4Clock < 0)
+            if (cfg.sh4Clock < 0 && cfg.slowCpu != cpuChoice)
+            {
+                cpuChoice = cfg.slowCpu;
+                dc_set_cpu_percent(cpuChoice >= CONFIG_CPU_MIN ? cpuChoice : 100);
+                LOG_INFO("[emu] SH-4 at %d%% of its speed (%s)", dc_cpu_percent(), cpuChoice >= CONFIG_CPU_MIN ? "the player's choice" : "automatic");
+            }
+            else if (cfg.sh4Clock < 0 && cfg.slowCpu < CONFIG_CPU_MIN)
             {
                 static u32 lastYuv;
                 u32 yuv = pvr_yuv_blocks();
@@ -3023,7 +3238,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
             fpsFrames = 0;
             t0 = now;
             cyclesAtT0 = sched_now();
-            if (maple_vmu_take_dirty()) vmu_save();
+            vmu_save_dirty();
             naomi_nvram_save();
             if (cfg.sampler && ++seconds % 5 == 0) xb_sampler_report();
         }
@@ -3063,6 +3278,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         }
     }
     rumble_stop_all();
+    xb_mic_stop();
     if (maple_vmu_take_dirty()) vmu_save();
     naomi_nvram_save();
     xb_pvr_sync();
@@ -3111,6 +3327,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     disc_set_read_ahead(-2);
     XbRaGameEnd();
     wide_patch_set(NULL);
+    game_patch_set(NULL, 0);
     cheat_free(s_cheats);
     s_cheats = NULL;
     return outcome;

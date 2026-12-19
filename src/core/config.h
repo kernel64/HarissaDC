@@ -28,7 +28,10 @@ void config_pad_defaults(u32 map[PADIN_COUNT], int *stick);
 
 enum { BIOS_HLE = 0, BIOS_REAL = 1, BIOS_AUTO = 2 };
 
+enum { CONFIG_DISPLAY_AUTO = 0, CONFIG_DISPLAY_43 = 1, CONFIG_DISPLAY_169 = 2 };
 enum { CONFIG_WIDE_OFF = 0, CONFIG_WIDE_AUTO = 1, CONFIG_WIDE_REVEAL = 2, CONFIG_WIDE_ANAMORPHIC = 3 };
+
+#define CONFIG_CPU_MIN 30
 
 struct Config
 {
@@ -51,6 +54,7 @@ struct Config
     int machine;
     int mmuSq;
     int renderWait;
+    int gamePatch;
     int renderOverlap;
     int fbReadback;
     int cable;
@@ -103,10 +107,12 @@ struct Config
     int artAll;
     int updateCheck;
     int rumble;
+    int mic;
     int vmuShared;
     int lightGun;
     int rotate;
     int artDownload;
+    int display;
     int aspect;
     int widescreen;
     int sideFill;
@@ -119,6 +125,7 @@ struct Config
     int zoom;
     int posX, posY;
     u32 padMap[PAD_PLAYERS][PADIN_COUNT];
+    int vmuScreen[PAD_PLAYERS];
     int padStick[PAD_PLAYERS];
     int padDead[PAD_PLAYERS];
     int padRange[PAD_PLAYERS];
@@ -144,6 +151,7 @@ struct Config
 
 void config_defaults(Config *c);
 int config_parse_text(Config *c, const char *text);
+int config_vmu_corner(int player, int v);
 int config_write(const Config *c, int withLastGame, char *out, int size);
 
 #endif

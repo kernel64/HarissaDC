@@ -17,6 +17,7 @@
 #include "cdda.h"
 #include "holly.h"
 #include "maple.h"
+#include "mic.h"
 #include "pvr.h"
 #include "../bios/hle_arcade.h"
 #include "../bios/hle_bios.h"
@@ -596,6 +597,8 @@ static void machine_state(StateIO *io)
     if (!io->loading || io->pos < h.total) modem_state(io);
     else modem_reset();
     if (g_machine == MACHINE_DREAMCAST && (!io->loading || io->pos < h.total)) maple_vmu_state(io);
+    if (g_machine == MACHINE_DREAMCAST) maple_vmu_lcd_state(io, !io->loading || io->pos < h.total);
+    if (g_machine == MACHINE_DREAMCAST) mic_state(io, !io->loading || io->pos < h.total);
     if (g_machine == MACHINE_NAOMI) naomi_state(io);
     if (g_machine == MACHINE_ATOMISWAVE) aw_state(io);
 }

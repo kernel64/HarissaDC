@@ -335,8 +335,10 @@ enum
     S_CPU, S_RENDERER, S_BIOS, G_VSYNC, S_AUDIO, S_VMU,
     G_RES,
     S_CDAUDIO,
+    S_MIC,
     S_SLOWCPU,
-    G_SIDES
+    G_SIDES,
+    S_VMUSCREEN, S_VMUSCREEN_LAST = S_VMUSCREEN + PAD_PLAYERS - 1
 };
 
 static const char *chev(int id)
@@ -499,8 +501,20 @@ static void settings_page(UiMenu *m, const Config *c, int page, int perGame, int
     case PG_INTERFACE:
     {
         static const int fpsLabels[4] = { T_OFF, T_FPS_ONLY, T_FPS_CPU, T_FPS_ALL };
+        static const int corners[5] = { T_OFF, T_CORNER_TL, T_CORNER_TR, T_CORNER_BL, T_CORNER_BR };
         UiMenuAdd(m, S_LANGUAGE, Tr(T_LANGUAGE), opens(v, sizeof(v), Tr(T_LANG_NAME)));
         UiMenuAdd(m, S_FPS, Tr(T_SHOW_FPS), chev(fpsLabels[c->showFps & 3]));
+        {
+            static char labels[PAD_PLAYERS][96];
+            int p;
+            for (p = 0; p < PAD_PLAYERS; p++)
+            {
+                int k = config_vmu_corner(p, c->vmuScreen[p]);
+                _snprintf(labels[p], sizeof(labels[p]) - 1, Tr(T_VMU_SCREEN), p + 1);
+                labels[p][sizeof(labels[p]) - 1] = 0;
+                UiMenuAdd(m, S_VMUSCREEN + p, labels[p], chev(corners[k]));
+            }
+        }
         if (s_fromList)
         {
             UiMenuAdd(m, S_ART_DL, Tr(T_ART_DOWNLOADS), onoff(c->artDownload));
@@ -522,13 +536,15 @@ static void settings_page(UiMenu *m, const Config *c, int page, int perGame, int
     {
         static const int bios[3] = { T_BIOS_HLE, T_BIOS_REAL, T_BIOS_AUTO };
         UiMenuAdd(m, S_CPU, Tr(T_CPU_NEXT), chev(c->useJit ? T_RECOMPILER : T_INTERPRETER));
-        UiMenuAdd(m, S_SLOWCPU, Tr(T_SLOW_CPU), chev(c->slowCpu == 1 ? T_ON : c->slowCpu == 2 ? T_OFF : T_ORIENT_AUTO));
+        UiMenuAdd(m, S_SLOWCPU, Tr(T_SLOW_CPU), c->slowCpu >= CONFIG_CPU_MIN ? arrows(v, sizeof(v), "%d%%", c->slowCpu)
+                                                : chev(c->slowCpu == 1 ? T_ON : c->slowCpu == 2 ? T_OFF : T_ORIENT_AUTO));
         UiMenuAdd(m, S_RENDERER, Tr(T_RENDERER_NEXT), chev(c->gpuRender ? T_GPU : T_SOFTWARE));
         UiMenuAdd(m, S_BIOS, Tr(T_BIOS_NEXT), chev(bios[c->biosMode >= 0 && c->biosMode <= 2 ? c->biosMode : 0]));
         UiMenuAdd(m, G_VSYNC, Tr(T_VSYNC), c->vsync == 2 ? chev(T_VSYNC_STRICT) : onoff(c->vsync));
         UiMenuAdd(m, S_AUDIO, Tr(T_AUDIO_MARGIN), arrows(v, sizeof(v), "%d ms", s_audioSteps[audio_step_of(c->audioMs)]));
         UiMenuAdd(m, S_CDAUDIO, Tr(T_CD_AUDIO), chev(c->cdRealtime ? T_CD_REALTIME : T_CD_GAME));
         UiMenuAdd(m, S_VMU, Tr(T_VMU_CARD), chev(c->vmuShared ? T_VMU_SHARED : T_VMU_PER_GAME));
+        UiMenuAdd(m, S_MIC, Tr(T_MIC), c->mic == 2 ? "< Kinect >" : chev(c->mic == 1 ? T_OFF : c->mic == 3 ? T_MIC_HEADSET : c->mic == 4 ? T_MIC_USB : T_ORIENT_AUTO));
         break;
     }
     }
@@ -984,8 +1000,30 @@ static int settings_change(Config *c, int id, int dir)
     case S_BIOS: c->biosMode = cycle(c->biosMode >= 0 && c->biosMode <= 2 ? c->biosMode : 0, 3, dir); return 1;
     case S_AUDIO: c->audioMs = s_audioSteps[clampi(audio_step_of(c->audioMs) + dir, 0, AUDIO_STEPS - 1)]; return 1;
     case S_CDAUDIO: c->cdRealtime = !c->cdRealtime; return 1;
-    case S_SLOWCPU: c->slowCpu = cycle(c->slowCpu >= 0 && c->slowCpu <= 2 ? c->slowCpu : 0, 3, dir); return 1;
+    case S_SLOWCPU:
+    {
+        const int steps = 2 + (100 - CONFIG_CPU_MIN) / 10;
+        int k = c->slowCpu >= CONFIG_CPU_MIN ? 1 + (100 - c->slowCpu) / 10 : 0;
+        k = cycle(k, steps, dir);
+        c->slowCpu = k ? 110 - 10 * k : 0;
+        return 1;
+    }
     case S_FPS: c->showFps = cycle(c->showFps, 4, dir); return 1;
+    case S_VMUSCREEN:
+    case S_VMUSCREEN + 1:
+    case S_VMUSCREEN + 2:
+    case S_VMUSCREEN + 3:
+    {
+        int p = id - S_VMUSCREEN, *v = &c->vmuScreen[p], k;
+        int order[3];
+        order[0] = 0;
+        order[1] = config_vmu_corner(p, p == 0 || p == 2 ? 1 : 2);
+        order[2] = config_vmu_corner(p, p == 0 || p == 2 ? 2 : 1);
+        for (k = 0; k < 3 && order[k] != config_vmu_corner(p, *v); k++) {}
+        *v = order[cycle(k < 3 ? k : 0, 3, dir)];
+        return 1;
+    }
+    case S_MIC: c->mic = cycle(c->mic >= 0 && c->mic <= 4 ? c->mic : 0, 5, dir); return 1;
     case S_ART_DL: c->artDownload = !c->artDownload; return 1;
     case S_VMU: c->vmuShared = !c->vmuShared; return 1;
     case G_PRESET:

@@ -8,8 +8,11 @@
 
 #include "../../core/config.h"
 
+extern int g_xb_display_43;
+
 void xb_display_draw(IDirect3DDevice9 *dev, IDirect3DTexture9 *tex, int srcW, int srcLines, const Config *cfg);
-void xb_display_view(int as43, float u0, float u1);
+enum { XB_VIEW_43 = 0, XB_VIEW_43_PART = 1, XB_VIEW_WIDE = 2 };
+void xb_display_view(int view, float u0, float u1);
 void xb_display_rect(float *x, float *y, float *w, float *h);
 
 #define DISPLAY_PRESETS 4

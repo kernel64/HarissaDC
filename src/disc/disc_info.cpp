@@ -87,6 +87,15 @@ static void find_wince_kernel(const char *name, u32 fad, u32 size, int dir)
     if (!_stricmp(base, "0WINCEOS.BIN")) s_winceFound = 1;
 }
 
+int disc_info_uses_mic(const DiscInfo *info)
+{
+    static const char *const products[] = { "MK-51048", "MK-51171", "MK-5114864", "MK-5112550" };
+    size_t i;
+    for (i = 0; i < sizeof(products) / sizeof(products[0]); i++)
+        if (!strcmp(info->product, products[i])) return 1;
+    return (info->peripherals & 0x400u) && info->peripherals != 0x0E000F10u;
+}
+
 int disc_info_uses_wince(const char *path, const DiscInfo *info)
 {
     u8 sector[2048];

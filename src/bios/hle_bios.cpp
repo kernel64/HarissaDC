@@ -62,6 +62,7 @@ static void hle_probe(u32 a, u32 size, int access)
 
 static int s_region = HLE_REGION_USA, s_language = HLE_LANG_ENGLISH;
 static int s_bootStatus;
+static int s_menuRequested;
 static u32 s_bootSectors;
 #define WINCE_TABLE_ADDR 0x8CE01000u
 
@@ -699,6 +700,8 @@ static void syscall_misc(void)
     case 1:
     case 3:
         LOG_INFO("[hle] return to the BIOS menu requested (r4=%u, from %08X)", R[4], g_sh4.pr);
+        s_menuRequested = 1;
+        sh4_set_sr(sh4_get_sr() | 0xF0u);
         g_sh4.pc = TRAP_IDLE;
         break;
     case 2:
@@ -872,6 +875,7 @@ void hle_bios_install(int region, int language)
     s_installed = 1;
     s_borrowed = 0;
     s_bootStatus = 0;
+    s_menuRequested = 0;
 }
 
 void hle_bios_init(void)
@@ -897,6 +901,7 @@ void hle_bios_reset(void)
     memset(&s_gd, 0, sizeof(s_gd));
     reset_mode();
     s_bootStatus = 0;
+    s_menuRequested = 0;
     if (s_borrowed)
     {
         g_sh4_hle_trap = NULL;
@@ -931,6 +936,11 @@ void hle_bios_after_load(void)
         g_sh4_hle_trap = NULL;
         s_borrowed = 0;
     }
+}
+
+int hle_bios_menu_requested(void)
+{
+    return s_menuRequested;
 }
 
 int hle_bios_boot_status(void)

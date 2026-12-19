@@ -18,6 +18,10 @@ Your reports fill this list: open an issue with the game, its format and what yo
 | Shenmue | Playable | Console | About 54 fps; changing discs works. |
 | Soulcalibur | Playable | Console | 60 fps, fights included. |
 | Street Fighter III: 3rd Strike | Playable | Console | 60 fps. |
+| Street Fighter III: Double Impact | Playable | Console | 60 fps; fights shown 4:3 at full height. |
+| Garou: Mark of the Wolves | Playable | Console | About 59 fps in the intro and fights, 40 in the intro's heaviest scene. |
+| Sakura Taisen 4 | Playable | Console | Battles at 54-60 fps, 60 elsewhere. |
+| Seaman | Starts | Console | 60 fps, with the microphone; talking to a grown Seaman not checked yet. |
 | Sonic Adventure | Playable | Console | 60 fps. |
 | Sonic Adventure 2 | Starts | Console | Menus at 60 fps; game not checked yet. |
 | Dragon Riders: Chronicles of Pern | Slow | Console | About 43 fps in heavy scenes, 60 elsewhere. |

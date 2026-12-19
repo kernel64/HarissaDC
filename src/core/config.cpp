@@ -9,6 +9,16 @@
 #include "ini.h"
 #include "log.h"
 
+static const char *const s_vmuScreens[5] = { "off", "topleft", "topright", "bottomleft", "bottomright" };
+
+int config_vmu_corner(int player, int v)
+{
+    int left;
+    if (v < 1 || v > 4) return 0;
+    left = v == 1 || v == 3;
+    return player < 2 ? (left ? 1 : 2) : (left ? 3 : 4);
+}
+
 void config_defaults(Config *c)
 {
     memset(c, 0, sizeof(*c));
@@ -52,6 +62,7 @@ void config_defaults(Config *c)
     c->sh4Clock = -1;
     c->rotate = -1;
     c->freePlay = 1;
+    c->gamePatch = 1;
     c->transSort = 1;
     c->modVols = 1;
     c->transDepth = 1;
@@ -179,6 +190,12 @@ static int pad_key(Config *c, const char *key, const char *value)
         c->padInvert[p] = ini_int(value, c->padInvert[p]) & 3;
         return 1;
     }
+    if (ini_key_is(key, "vmuscreen"))
+    {
+        for (in = 0; in < 5; in++)
+            if (ini_key_is(value, s_vmuScreens[in])) c->vmuScreen[p] = config_vmu_corner(p, in);
+        return 1;
+    }
     for (in = 0; in < PADIN_COUNT; in++)
         if (ini_key_is(key, s_padInKey[in]))
         {
@@ -228,6 +245,7 @@ static int on_key(void *user, const char *section, const char *key, const char *
     else if (ini_key_is(key, "machine")) c->machine = ini_key_is(value, "naomi") ? 1 : 0;
     else if (ini_key_is(key, "mmusq")) c->mmuSq = ini_key_is(value, "on") ? 1 : ini_key_is(value, "off") ? 2 : 0;
     else if (ini_key_is(key, "renderwait")) c->renderWait = ini_key_is(value, "late") ? 1 : ini_key_is(value, "wait") ? 2 : 0;
+    else if (ini_key_is(key, "gamepatch")) c->gamePatch = ini_bool(value, c->gamePatch);
     else if (ini_key_is(key, "renderoverlap")) c->renderOverlap = ini_key_is(value, "on") ? 1 : ini_key_is(value, "off") ? 2 : 0;
     else if (ini_key_is(key, "fbreadback")) c->fbReadback = ini_key_is(value, "on") ? 1 : ini_key_is(value, "off") ? 2 : 0;
     else if (ini_key_is(key, "cable")) c->cable = ini_key_is(value, "vga") ? 1 : ini_key_is(value, "rgb") ? 2 : 0;
@@ -275,7 +293,12 @@ static int on_key(void *user, const char *section, const char *key, const char *
     else if (ini_key_is(key, "kblayout")) c->kbLayout = ini_key_is(value, "qwerty") ? 1 : ini_key_is(value, "azerty") ? 2 : 0;
     else if (ini_key_is(key, "keyboard"))
         c->keyboard = ini_key_is(value, "off") || ini_key_is(value, "0") ? 5 : value[0] >= '1' && value[0] <= '4' && !value[1] ? value[0] - '0' : 0;
-    else if (ini_key_is(key, "slowcpu")) c->slowCpu = ini_key_is(value, "on") || ini_key_is(value, "1") ? 1 : ini_key_is(value, "off") || ini_key_is(value, "0") ? 2 : 0;
+    else if (ini_key_is(key, "slowcpu"))
+    {
+        int pct = ini_int(value, 0);
+        c->slowCpu = ini_key_is(value, "on") || ini_key_is(value, "1") ? 1 : ini_key_is(value, "off") || ini_key_is(value, "0") ? 2
+                   : pct >= CONFIG_CPU_MIN && pct <= 100 ? pct : 0;
+    }
     else if (ini_key_is(key, "palshader")) c->palShader = ini_key_is(value, "on") ? 1 : ini_key_is(value, "off") ? 2 : 0;
     else if (ini_key_is(key, "exactdepth")) c->exactDepth = ini_key_is(value, "on") || ini_key_is(value, "1") ? 1 : ini_key_is(value, "off") || ini_key_is(value, "0") ? 2 : 0;
     else if (ini_key_is(key, "hugedepth")) c->hugeDepth = ini_bool(value, c->hugeDepth);
@@ -304,11 +327,14 @@ static int on_key(void *user, const char *section, const char *key, const char *
     else if (ini_key_is(key, "artall")) c->artAll = ini_int(value, c->artAll);
     else if (ini_key_is(key, "updatecheck")) c->updateCheck = ini_int(value, c->updateCheck);
     else if (ini_key_is(key, "rumble")) c->rumble = ini_bool(value, c->rumble);
+    else if (ini_key_is(key, "mic")) c->mic = ini_key_is(value, "off") || ini_key_is(value, "0") ? 1 : ini_key_is(value, "kinect") ? 2 : ini_key_is(value, "headset") ? 3 : ini_key_is(value, "usb") ? 4 : 0;
     else if (ini_key_is(key, "vmu")) c->vmuShared = ini_key_is(value, "shared");
     else if (ini_key_is(key, "cdaudio")) c->cdRealtime = ini_key_is(value, "realtime") || ini_bool(value, 0);
     else if (ini_key_is(key, "lightgun")) c->lightGun = ini_bool(value, c->lightGun);
     else if (ini_key_is(key, "rotate")) c->rotate = ini_key_is(value, "auto") ? -1 : ini_int(value, c->rotate);
     else if (ini_key_is(key, "artdownload")) c->artDownload = ini_int(value, c->artDownload);
+    else if (ini_key_is(key, "display"))
+        c->display = ini_key_is(value, "4:3") ? CONFIG_DISPLAY_43 : ini_key_is(value, "16:9") ? CONFIG_DISPLAY_169 : CONFIG_DISPLAY_AUTO;
     else if (ini_key_is(key, "aspect")) c->aspect = ini_key_is(value, "stretch") ? 1 : 0;
     else if (ini_key_is(key, "widescreen"))
         c->widescreen = ini_key_is(value, "auto") || ini_key_is(value, "1") || ini_key_is(value, "on") ? CONFIG_WIDE_AUTO
@@ -390,8 +416,9 @@ int config_write(const Config *c, int withLastGame, char *out, int size)
                 r = _snprintf(out + n, size - n, "%s%s=%s\r\n", prefix, s_padInKey[in], len ? list : "none");
                 if (r > 0 && n + r < size) n += r;
             }
-            r = _snprintf(out + n, size - n, "%sstick=%s\r\n%sdeadzone=%d\r\n%ssensitivity=%d\r\n%sinvert=%d\r\n", prefix,
-                          c->padStick[p] == PAD_STICK_RIGHT ? "right" : c->padStick[p] == PAD_STICK_NONE ? "none" : "left", prefix, c->padDead[p], prefix, c->padRange[p], prefix, c->padInvert[p]);
+            r = _snprintf(out + n, size - n, "%sstick=%s\r\n%sdeadzone=%d\r\n%ssensitivity=%d\r\n%sinvert=%d\r\n%svmuscreen=%s\r\n", prefix,
+                          c->padStick[p] == PAD_STICK_RIGHT ? "right" : c->padStick[p] == PAD_STICK_NONE ? "none" : "left", prefix, c->padDead[p], prefix, c->padRange[p], prefix, c->padInvert[p],
+                          prefix, s_vmuScreens[c->vmuScreen[p] >= 0 && c->vmuScreen[p] <= 4 ? c->vmuScreen[p] : 0]);
             if (r > 0 && n + r < size) n += r;
         }
         {
@@ -406,8 +433,11 @@ int config_write(const Config *c, int withLastGame, char *out, int size)
                           c->biosMode == BIOS_REAL ? "real" : c->biosMode == BIOS_AUTO ? "auto" : "hle", c->audioMs,
                           c->cdRealtime ? "realtime" : "game", c->vmuShared ? "shared" : "game");
             if (r > 0 && n + r < size) n += r;
-            r = _snprintf(out + n, size - n, "slowcpu=%s\r\nkblayout=%s\r\n", c->slowCpu == 1 ? "on" : c->slowCpu == 2 ? "off" : "auto",
-                          c->kbLayout == 1 ? "qwerty" : c->kbLayout == 2 ? "azerty" : "auto");
+            char cpu[16];
+            if (c->slowCpu >= CONFIG_CPU_MIN) _snprintf(cpu, sizeof(cpu), "%d", c->slowCpu);
+            else strcpy(cpu, c->slowCpu == 1 ? "on" : c->slowCpu == 2 ? "off" : "auto");
+            r = _snprintf(out + n, size - n, "slowcpu=%s\r\nkblayout=%s\r\nmic=%s\r\n", cpu,
+                          c->kbLayout == 1 ? "qwerty" : c->kbLayout == 2 ? "azerty" : "auto", c->mic == 1 ? "off" : c->mic == 2 ? "kinect" : c->mic == 3 ? "headset" : c->mic == 4 ? "usb" : "auto");
             if (r > 0 && n + r < size) n += r;
         }
     }

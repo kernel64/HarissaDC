@@ -1,0 +1,3 @@
+; (no LIBRARY line: the XDK names the linked file itself)
+EXPORTS
+    xb_mic_module_api @1 NONAME
