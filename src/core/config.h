@@ -136,6 +136,7 @@ struct Config
     char cheats[256];
     int cheatOn;
     int achievements;
+    int xboxAch;
     int raTest;
     int raToast;
     int achAt;

@@ -1,5 +1,23 @@
 # Changes
 
+## 0.5.3 (2026-12-22)
+
+**Changed**
+
+- **HarissaDC's own Xbox 360 achievements** are off unless you turn them on (Settings > Achievements > Xbox 360 achievements). This also applies when you update from an older version. Achievements already in your profile stay there.
+
+**Fixed**
+
+- **Alone in the Dark: The New Nightmare**: "New Game" was greyed out in the main menu when no Dreamcast BIOS files were used. The built-in BIOS now lets the game recognise its first disc. The fix applies to every region; it was tested with the USA version.
+- **Save states**: when a save state cannot be written (disk full...), the state already in the slot is kept instead of being lost, and the message gives the error and the free space.
+- **Sonic Adventure (USA) with the "Widescreen 16:9" patch in its disc image**: HarissaDC recognises the patch, leaves its own 16:9 patch off and shows the whole picture (Settings > Graphics > Aspect ratio: 16:9).
+
+**Known issues**
+
+- Arcade games that need a network server (Dragon Treasure 3...) stop and wait for it; the trackball games (Bass Fishing Challenge, Wai Wai Drive) have no trackball yet.
+- The Atomiswave versions of the wheel and light gun games (Maximum Speed, Faster Than Speed, Sports Shooting USA, Ranger Mission...) are not checked on a console yet.
+- Looney Tunes: Space Race's races, Unreal Tournament, Dragon Riders and Test Drive Le Mans stay below 60 fps in their heaviest scenes.
+
 ## 0.5.2 (2026-12-19)
 
 **New**

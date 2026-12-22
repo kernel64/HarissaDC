@@ -356,6 +356,7 @@ static int on_key(void *user, const char *section, const char *key, const char *
     }
     else if (ini_key_is(key, "cheaton")) c->cheatOn = ini_int(value, -1);
     else if (ini_key_is(key, "jittrail")) c->jitTrail = ini_bool(value, 0);
+    else if (ini_key_is(key, "xboxach")) c->xboxAch = ini_bool(value, c->xboxAch);
     else if (ini_key_is(key, "achievements")) c->achievements = ini_bool(value, c->achievements);
     else if (ini_key_is(key, "ratest")) c->raTest = ini_int(value, 0);
     else if (ini_key_is(key, "ratoast")) c->raToast = ini_int(value, 0);
@@ -448,7 +449,7 @@ int config_write(const Config *c, int withLastGame, char *out, int size)
     }
     if (withLastGame)
     {
-        int r = _snprintf(out + n, size - n, "artdownload=%d\r\nachievements=%d\r\n", c->artDownload, c->achievements);
+        int r = _snprintf(out + n, size - n, "artdownload=%d\r\nachievements=%d\r\nxboxach=%d\r\n", c->artDownload, c->achievements, c->xboxAch);
         if (r > 0 && n + r < size) n += r;
     }
     if (withLastGame && c->lang[0])

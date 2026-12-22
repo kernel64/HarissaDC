@@ -22,7 +22,7 @@ Your reports fill this list: open an issue with the game, its format and what yo
 | Garou: Mark of the Wolves | Playable | Console | About 59 fps in the intro and fights, 40 in the intro's heaviest scene. |
 | Sakura Taisen 4 | Playable | Console | Battles at 54-60 fps, 60 elsewhere. |
 | Seaman | Starts | Console | 60 fps, with the microphone; talking to a grown Seaman not checked yet. |
-| Sonic Adventure | Playable | Console | 60 fps. |
+| Sonic Adventure | Playable | Console | 60 fps; true 16:9, also with a disc image patched for it (USA). |
 | Sonic Adventure 2 | Starts | Console | Menus at 60 fps; game not checked yet. |
 | Dragon Riders: Chronicles of Pern | Slow | Console | About 43 fps in heavy scenes, 60 elsewhere. |
 | Draconus: Cult of the Wyrm | Playable | Console | The forest at full speed (fewer pictures, at the game's own pace). |

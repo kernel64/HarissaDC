@@ -705,8 +705,12 @@ static void syscall_misc(void)
         g_sh4.pc = TRAP_IDLE;
         break;
     case 2:
+    {
+        u32 base = disc() ? iso_base_fad(disc()) : 0;
+        if (base) read_sectors(IP_BIN_ADDR + 0x100, base, 7, 0);
         R[0] = disc() ? 0 : 0xFFFFFFFFu;
         break;
+    }
     default:
         LOG_WARN("[hle] misc syscall r4=%u", R[4]);
         break;

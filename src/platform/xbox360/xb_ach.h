@@ -7,6 +7,7 @@
 #include "xb_ach_ids.h"
 
 void XbAchInit(int enabled);
+void XbAchSetOn(int on);
 void XbAchUnlock(int id);
 void XbAchCheckRa(void);
 

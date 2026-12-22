@@ -328,7 +328,7 @@ enum { PG_MAIN = 0, PG_PICTURE, PG_EFFECTS, PG_INTERFACE, PG_ACH, PG_ADVANCED, P
 enum
 {
     S_PICTURE = 1, S_EFFECTS, S_CONTROLS, S_INTERFACE, S_ACH, S_ADVANCED, S_SAVE_ALL, S_SAVE_GAME, S_BACK,
-    S_RA_ON = 90, S_RA_ACCOUNT,
+    S_RA_ON = 90, S_RA_ACCOUNT, S_XACH_ON,
     G_FORMAT = 100, G_ROTATE, G_BRIGHT, G_ZOOM, G_POSX, G_POSY,
     G_PRESET, G_TEXFILTER, G_SMOOTH, G_FXAA, G_SHARPEN, G_BLUR, G_SCREEN,
     S_LANGUAGE, S_FPS, S_ART_DL, S_ART_ALL,
@@ -530,6 +530,7 @@ static void settings_page(UiMenu *m, const Config *c, int page, int perGame, int
         UiTextFit(UI_REGULAR, 21, 300, st == XB_RA_IN ? XbRaUser() : st == XB_RA_BUSY ? Tr(T_RA_CONNECTING) : st == XB_RA_OUT ? Tr(T_RA_NOT_CONNECTED) : "-",
                   name, sizeof(name));
         UiMenuAdd(m, S_RA_ACCOUNT, Tr(T_RA_ACCOUNT), name);
+        UiMenuAdd(m, S_XACH_ON, Tr(T_XACH_ENABLE), onoff(c->xboxAch));
         break;
     }
     case PG_ADVANCED:
@@ -1130,6 +1131,15 @@ int SettingsScreen(IDirect3DDevice9 *dev, Config *c, const char *gameFolder, UiB
             sprintf(value, "%d", c->achievements);
             SettingsSaveKey(all, "achievements", value);
             XbRaSetEnabled(c->achievements);
+            settings_page(&m, c, page, perGame, m.sel);
+            continue;
+        }
+        if ((down & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT)) && id == S_XACH_ON)
+        {
+            c->xboxAch = !c->xboxAch;
+            SettingsSaveKey(all, "xboxach", c->xboxAch ? "1" : "0");
+            XbAchSetOn(c->xboxAch);
+            if (c->xboxAch) UiNotify(Tr(T_XACH_WARN), 6000, NULL);
             settings_page(&m, c, page, perGame, m.sel);
             continue;
         }

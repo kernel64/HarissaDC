@@ -528,6 +528,7 @@ static int wide_mode_of(const Config *c, const DiscInfo *info)
     if (!c->gpuRender || c->aspect || g_xb_display_43 || vmu_screens_on(c)) mode = WIDE_OFF;
     else if (c->widescreen == CONFIG_WIDE_REVEAL) mode = WIDE_REVEAL;
     else if (c->widescreen == CONFIG_WIDE_ANAMORPHIC) mode = WIDE_ANAMORPHIC;
+    else if (c->widescreen == CONFIG_WIDE_AUTO && !s_arcadeTitle[0] && wide_image_patched(info)) mode = WIDE_REVEAL;
     else if (c->widescreen == CONFIG_WIDE_AUTO && patch) mode = WIDE_ANAMORPHIC;
     else if (c->widescreen == CONFIG_WIDE_AUTO && info->product[0])
         for (k = 0; k < sizeof(s_wideProfile) / sizeof(s_wideProfile[0]); k++)
@@ -1466,13 +1467,19 @@ static int state_exists(const char *gameFolder, int slot)
     return GetFileAttributesA(path) != (DWORD)-1;
 }
 
+static DWORD s_fileError;
+
 static int file_io(HANDLE h, u8 *p, u32 bytes, int write)
 {
     while (bytes)
     {
         DWORD n = bytes > (1u << 20) ? (1u << 20) : bytes, done = 0;
         BOOL ok = write ? WriteFile(h, p, n, &done, NULL) : ReadFile(h, p, n, &done, NULL);
-        if (!ok || done != n) return -1;
+        if (!ok || done != n)
+        {
+            s_fileError = ok ? 0 : GetLastError();
+            return -1;
+        }
         p += n;
         bytes -= n;
     }
@@ -1486,6 +1493,7 @@ static int state_save(const char *gameFolder, int slot, int disc, char *error, i
     u32 size = dc_state_size();
     u8 *buf = (u8 *)malloc(size);
     HANDLE h;
+    DWORD why = 0;
     int r = -1;
     state_path(gameFolder, slot, path, sizeof(path));
     if (!buf)
@@ -1494,24 +1502,63 @@ static int state_save(const char *gameFolder, int slot, int disc, char *error, i
         error[errorSize - 1] = 0;
         return -1;
     }
-    if (dc_state_save(buf, size) == 0)
+    if (dc_state_save(buf, size) != 0)
+        LOG_ERROR("[emu] save state: the machine does not fit in its %u bytes", size);
+    else
     {
-        h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h != INVALID_HANDLE_VALUE)
+        char tmp[sizeof(path)];
+        char *ext;
+        strcpy(tmp, path);
+        ext = strrchr(tmp, '.');
+        if (ext) strcpy(ext, ".tmp");
+        h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            why = GetLastError();
+            LOG_ERROR("[emu] save state: cannot create %s (error %u)", tmp, (unsigned)why);
+        }
+        else
         {
             hd.magic = STATE_FILE_MAGIC;
             hd.disc = (u32)disc;
             hd.bytes = size;
             hd.reserved = 0;
             r = file_io(h, (u8 *)&hd, sizeof(hd), 1) == 0 && file_io(h, buf, size, 1) == 0 ? 0 : -1;
+            if (r != 0)
+            {
+                why = s_fileError;
+                LOG_ERROR("[emu] save state: writing %s stopped at byte %u of %u (error %u)", tmp,
+                          (unsigned)SetFilePointer(h, 0, NULL, FILE_CURRENT), (unsigned)(sizeof(hd) + size), (unsigned)why);
+            }
             CloseHandle(h);
-            if (r != 0) DeleteFileA(path);
+            if (r == 0)
+            {
+                DeleteFileA(path);
+                if (!MoveFileA(tmp, path))
+                {
+                    why = GetLastError();
+                    LOG_ERROR("[emu] save state: cannot rename %s to %s (error %u)", tmp, path, (unsigned)why);
+                    r = -1;
+                }
+            }
+            else
+                DeleteFileA(tmp);
         }
     }
     free(buf);
     if (r != 0)
     {
+        char dir[XB_FS_DIR_MAX];
+        ULARGE_INTEGER room;
+        size_t len;
+        room.QuadPart = 0;
+        xb_fs_data_dir(dir, sizeof(dir), "saves");
+        if (!GetDiskFreeSpaceExA(dir, &room, NULL, NULL)) LOG_ERROR("[emu] save state: free space unknown (error %u)", (unsigned)GetLastError());
+        LOG_ERROR("[emu] save state: %u KB needed, %u MB free", (unsigned)(size >> 10), (unsigned)(room.QuadPart >> 20));
         _snprintf(error, errorSize, Tr(T_STATE_CANNOT_WRITE), path);
+        error[errorSize - 1] = 0;
+        len = strlen(error);
+        _snprintf(error + len, errorSize - len, " (%u, %u MB)", (unsigned)why, (unsigned)(room.QuadPart >> 20));
         error[errorSize - 1] = 0;
     }
     else
@@ -1995,6 +2042,7 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
     int audioThread = 0;
     int slowCpuWhenBehind = 0;
     int slowCpuClimb = 0;
+    int wideImage = 0;
     int cpuChoice = 0;
     int wince = 0;
     int gunPort = 0;
@@ -2272,6 +2320,8 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         { extern int g_xb_huge_depth; g_xb_huge_depth = cfg.hugeDepth; }
         g_xb_fog = cfg.fog;
         g_xb_widescreen = wide_mode_of(&cfg, &info);
+        wideImage = g_machine == MACHINE_DREAMCAST && wide_image_patched(&info);
+        g_xb_sides_drawn = wideImage;
         if (cfg.widescreen) LOG_INFO("[emu] 16:9: %s", g_xb_widescreen == WIDE_REVEAL ? "the sides beyond the 4:3 picture shown"
                                                         : g_xb_widescreen == WIDE_ANAMORPHIC ? (wide_patch_active() ? "the game's 16:9 patch, its picture stretched" : "the picture stretched (the game draws 16:9)")
                                                                                              : "4:3 picture, the sides filled");
@@ -2875,6 +2925,15 @@ int xb_emu_run(IDirect3DDevice9 *dev, const Config *baseCfg, const char *entry)
         frames++;
         fpsFrames++;
         cheat_apply(s_cheats);
+        if (g_machine == MACHINE_DREAMCAST && wide_image_patched(&info) != wideImage)
+        {
+            wideImage = !wideImage;
+            g_xb_sides_drawn = wideImage;
+            g_xb_widescreen = wide_mode_of(&cfg, &info);
+            LOG_INFO("[emu] 16:9: %s", !wideImage ? "the disc image's own patch is gone"
+                                       : g_xb_widescreen == WIDE_REVEAL ? "patched in the disc image: shown with its sides"
+                                                                        : "patched in the disc image (not shown 16:9: the player's settings)");
+        }
         wide_patch_apply();
         game_patch_apply();
         XbRaFrame(cheat_active(s_cheats));

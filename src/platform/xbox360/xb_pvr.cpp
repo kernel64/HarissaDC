@@ -161,6 +161,9 @@ static u32 s_sidePixels;
 #define SIDE_EMPTY_PCT 2
 #define SIDE_CROP_AFTER 20
 #define SIDE_FULL_AFTER 180
+int g_xb_sides_drawn;
+#define SIDE_DRAWN_EMPTY_PCT 30
+#define SIDE_DRAWN_FULL_AFTER 10
 static f32 s_pullU, s_pullV, s_midU, s_midV;
 
 struct RenderJob
@@ -2466,7 +2469,7 @@ static void render_frame(void)
         if (s_sideQueryBusy && s_sideQuery->GetData(&left, sizeof(left), 0) == S_OK)
         {
             s_sideQueryBusy = 0;
-            if (s_sidePixels && left * 100u > s_sidePixels * SIDE_EMPTY_PCT)
+            if (s_sidePixels && left * 100u > s_sidePixels * (g_xb_sides_drawn ? SIDE_DRAWN_EMPTY_PCT : SIDE_EMPTY_PCT))
             {
                 s_sideFullRun = 0;
                 if (++s_sideEmptyRun >= SIDE_CROP_AFTER && !s_sideCrop)
@@ -2478,7 +2481,7 @@ static void render_frame(void)
             else
             {
                 s_sideEmptyRun = 0;
-                if (++s_sideFullRun >= SIDE_FULL_AFTER && s_sideCrop)
+                if (++s_sideFullRun >= (g_xb_sides_drawn ? SIDE_DRAWN_FULL_AFTER : SIDE_FULL_AFTER) && s_sideCrop)
                 {
                     s_sideCrop = 0;
                     LOG_INFO("[xenos] 16:9: the sides drawn again: shown");

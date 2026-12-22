@@ -161,7 +161,7 @@ The settings are sorted into pages, from the game list (Y) and from the in-game 
   resolution), box art downloads, **Memory card screen** (the little screen of each
   controller's memory card, in the side bars of the 4:3 picture; off by default; on a 4:3
   display, over the corners of the picture).
-- **Achievements**: RetroAchievements (see below).
+- **Achievements**: RetroAchievements, HarissaDC's own Xbox 360 achievements (see below).
 - **Advanced**: CPU, renderer, BIOS (built-in, Sega's, or Sega's when present), V-Sync,
   audio margin, CD audio (follow the game, or real time), **Emulated CPU speed** (Auto, or 100%
   down to 30%; Auto slows the Dreamcast's CPU only when a game known to gain from it falls
@@ -212,12 +212,13 @@ file or a `.txt` list of codes.
   Achievements unlock as you play (softcore), with a notification; the in-game menu lists
   the game's achievements, unlocked ones first. They pause while a cheat is on, until the
   game restarts.
-- **Xbox 360 achievements**: HarissaDC has its own (23, 1000 G), earned with your
+- **Xbox 360 achievements**: HarissaDC has its own (23, 1000 G), off by default: turn them
+  on in **Settings > Achievements > Xbox 360 achievements**. They are earned with your
   RetroAchievements progress (first unlock, number of unlocks, points, games completed...).
 
 > **Warning**: these achievements are written to your Xbox profile. Achievements from a
 > homebrew title on a profile that is used online can get the account banned. If your
-> profile goes online, do not use it with HarissaDC: use an offline profile.
+> profile goes online, leave them off; an offline profile is the safest choice.
 
 ## Box art
 

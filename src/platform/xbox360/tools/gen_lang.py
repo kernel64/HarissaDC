@@ -226,7 +226,7 @@ def main():
             "interface": [("LANGUAGE", names, 0), ("SHOW_FPS", [t["OFF"], t["FPS_ONLY"], t["FPS_CPU"], t["FPS_ALL"]], 1),
                           ("ART_DOWNLOADS", onoff, 1), ("ART_ALL", [], 1), ("BACK", [], 1)],
             "achievements": [("RA_ENABLE", onoff, 1), ("RA_ACCOUNT", [t["RA_NOT_CONNECTED"], t["RA_CONNECTING"], "WWWWWWWWWWWW"], 0),
-                             ("BACK", [], 1)],
+                             ("XACH_ENABLE", onoff, 1), ("BACK", [], 1)],
             "advanced": [("CPU_NEXT", [t["RECOMPILER"], t["INTERPRETER"]], 1), ("RENDERER_NEXT", [t["GPU"], t["SOFTWARE"]], 1),
                          ("BIOS_NEXT", [t["BIOS_HLE"], t["BIOS_REAL"], t["BIOS_AUTO"]], 1),
                          ("VSYNC", onoff + [t["VSYNC_STRICT"]], 1), ("AUDIO_MARGIN", ["500 ms"], 1), ("BACK", [], 1)],

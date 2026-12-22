@@ -9,6 +9,7 @@
 
 enum { WIDE_OFF = 0, WIDE_REVEAL = 1, WIDE_ANAMORPHIC = 2 };
 extern int g_xb_widescreen;
+extern int g_xb_sides_drawn;
 
 int xb_pvr_init(IDirect3DDevice9 *dev);
 void xb_pvr_reset(void);

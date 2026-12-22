@@ -104,6 +104,7 @@ int __cdecl main()
     LOG_INFO("[main] %s %s (Xbox 360), %s-endian, %d-bit pointers", EMU_NAME, EMU_VERSION,
              EMU_HOST_BIG_ENDIAN ? "big" : "little", (int)(sizeof(void *) * 8));
     load_settings(&cfg);
+    XbAchSetOn(cfg.xboxAch);
     if (cfg.xinput[0]) XbPadScript(cfg.xinput);
 
     if (cfg.mountDrives) xb_fs_mount_drives();

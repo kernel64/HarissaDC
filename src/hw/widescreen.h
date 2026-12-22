@@ -22,6 +22,7 @@ struct WidePatch
 
 const WidePatch *wide_patch_find(const DiscInfo *info);
 const WidePatch *wide_patch_find_arcade(const char *name, const char *romSet);
+int wide_image_patched(const DiscInfo *info);
 u32 wide_patch_count(void);
 u32 wide_patch_count_arcade(void);
 

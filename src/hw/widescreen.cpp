@@ -109,6 +109,27 @@ const WidePatch *wide_patch_find(const DiscInfo *info)
     return NULL;
 }
 
+struct WideImage
+{
+    const char *product;
+    u32 offset[2], value[2];
+};
+static const WideImage s_images[] = {
+    { "MK-51000", { 0x00014EB4, 0x00014EB8 }, { 0xC3540000, 0x44558000 } },
+};
+
+static u32 ram_read32(u32 off);
+
+int wide_image_patched(const DiscInfo *info)
+{
+    size_t i;
+    if (!info) return 0;
+    for (i = 0; i < sizeof(s_images) / sizeof(s_images[0]); i++)
+        if (!strcmp(s_images[i].product, info->product))
+            return ram_read32(s_images[i].offset[0]) == s_images[i].value[0] && ram_read32(s_images[i].offset[1]) == s_images[i].value[1];
+    return 0;
+}
+
 static const WidePatch *s_active;
 static u32 s_kept[WIDE_PATCH_MAX];
 static u32 s_keptMask;
